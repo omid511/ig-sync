@@ -1,0 +1,488 @@
+"""Bounded, local project and technique graph; per-Reel reports retain the full evidence."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import unicodedata
+from hashlib import sha256
+from pathlib import Path
+from time import time
+from urllib.parse import urlsplit
+
+from ig_enrich import _safe_url, _text
+
+_MAX_NODES = 384
+_MAX_SUPPORT = 4
+_FINDINGS_PER_REEL = 3
+_LINK_AGE = 90 * 86400
+_STOP = set("a an and are as at be by for from in is it of on or that the their this to use using with you your".split())
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS node (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL,
+    detail TEXT NOT NULL, link TEXT, checked_at INTEGER NOT NULL, seen_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS evidence (
+    node_id TEXT NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+    reel TEXT NOT NULL, url TEXT NOT NULL, seen_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, reel)
+);
+CREATE INDEX IF NOT EXISTS evidence_reel ON evidence(reel);
+CREATE TABLE IF NOT EXISTS alias (
+    name TEXT NOT NULL, node_id TEXT NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+    detail TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (name, node_id)
+);
+CREATE INDEX IF NOT EXISTS alias_node ON alias(node_id);
+"""
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())
+
+
+def _name(text: str) -> str:
+    return "".join(_words(text))
+
+
+def _terms(text: str) -> set[str]:
+    return {word for word in _words(text) if len(word) >= 3 and word not in _STOP}
+
+
+def _same_purpose(left: str, right: str) -> bool:
+    a, b = _terms(left), _terms(right)
+    return len(a & b) >= 2 and 2 * len(a & b) >= len(a | b)
+
+
+def _project(url: str) -> str:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").removeprefix("www.")
+    path = parts.path.rstrip("/")
+    # GitHub and Codeberg docs/issues are evidence about a repository, not new projects.
+    if host in {"github.com", "codeberg.org"}:
+        fields = path.split("/")
+        if len(fields) >= 3:
+            path = "/".join(fields[:3]).lower().removesuffix(".git")
+    elif host == "gitlab.com":
+        path = path.split("/-/", 1)[0].removesuffix(".git").lower()
+    return f"project:{host}{path}"
+
+
+def _technique(entry: dict) -> str:
+    return _detail_key("technique", entry["instruction"])
+
+
+def _detail_key(kind: str, detail: str) -> str:
+    # Preserve punctuation in formulas, commands, flags, and selectors that changes meaning.
+    normalized = " ".join(unicodedata.normalize("NFKC", detail).split())
+    return f"{kind}:" + sha256(normalized.encode()).hexdigest()
+
+
+def _decision_reason(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= 600 and value.isprintable() and bool(value.strip())
+
+
+def _valid_citation(value: object) -> bool:
+    if not isinstance(value, dict) or value.keys() != {"source", "quote", "frame"} or not _text(value["quote"], 600):
+        return False
+    source, frame = value["source"], value["frame"]
+    if source == "frame":
+        return type(frame) is int and 0 <= frame < 24
+    return source in ("caption", "transcript") and frame is None
+
+
+def _reviews(report: dict):
+    analysis = report["analysis"]
+    admissions = report.get("admissions")
+    if not isinstance(admissions, dict):
+        admissions = {}
+    links = report.get("links", [])
+    items = analysis["items"]
+    aligned = isinstance(links, list) and len(links) == len(items)
+    for prefix, kind, entries, title, text, title_limit, text_limit in (
+        ("p", "project", items, "name", "useful_for", 120, 600),
+        ("t", "technique", analysis["insights"], "title", "instruction", 160, 1800),
+        ("k", "knowledge", analysis.get("knowledge", []), "title", "detail", 160, 600),
+    ):
+        for index, entry in enumerate(entries):
+            finding_id = f"{prefix}{index + 1}"
+            fields = entry if isinstance(entry, dict) else {}
+            label, detail, evidence = (fields.get(field) for field in (title, text, "evidence"))
+            row = {"id": finding_id, "kind": kind, "label": label, "detail": detail,
+                   "evidence": evidence, "for_skill": False}
+            problem = None
+            if not _text(label, title_limit) or not _text(detail, text_limit):
+                problem = "Finding requires a label and a specific purpose, instruction, or knowledge detail."
+            elif not _valid_citation(evidence):
+                problem = "Finding requires a valid caption, transcript, or frame citation."
+            identity = [finding_id, kind, label, detail, evidence]
+            if kind == "project":
+                link = links[index] if aligned else None
+                row["link"] = link
+                if (isinstance(link, dict) and link.get("status") == "verified"
+                        and (url := _safe_url(link.get("url"))) and _safe_url(link.get("source_url"))
+                        and _text(link.get("name"), 120) and _text(link.get("reason"), 600)
+                        and (urlsplit(url).hostname not in {"github.com", "gitlab.com", "codeberg.org"}
+                             or len(urlsplit(url).path.strip("/").split("/")) >= 2)):
+                    identity.extend((_project(url), link["name"]))
+                    row["label"] = link["name"]
+                else:
+                    problem = problem or "Project requires a verified official link for a standalone project."
+            fingerprint = None if problem else sha256(
+                json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            stored = admissions.get(finding_id)
+            if finding_id in admissions:
+                if (fingerprint is not None and isinstance(stored, dict)
+                        and stored.get("fingerprint") == fingerprint and _decision_reason(stored.get("reason"))
+                        and type(stored.get("for_skill")) is bool and (kind != "knowledge" or not stored["for_skill"])):
+                    row.update(status="admitted", reason=stored["reason"], for_skill=stored["for_skill"])
+                else:
+                    row.update(status="stale", reason=problem or "Finding or admission changed; review it again.")
+            elif problem:
+                row.update(status="ineligible", reason=problem)
+            else:
+                row.update(status="pending", reason="No review decision recorded.")
+            yield row, fingerprint, entry
+
+
+def _bounded_reviews(report: dict) -> list:
+    findings = list(_reviews(report))
+    if sum(row["status"] == "admitted" for row, _, _ in findings) > _FINDINGS_PER_REEL:
+        for row, _, _ in findings:
+            if row["status"] == "admitted":
+                row.update(status="stale", for_skill=False,
+                           reason=f"Report exceeds {_FINDINGS_PER_REEL} admissions; review it again.")
+    return findings
+
+
+def review_findings(report: dict) -> list[dict]:
+    """List source-position IDs and explain eligibility or the recorded human decision."""
+    findings = [row for row, _, _ in _bounded_reviews(report)]
+    admitted = {_rank_identity(report, row) for row in findings
+                if row["kind"] == "project" and row["status"] == "admitted"}
+    for row in findings:
+        if row["kind"] != "project" or row["status"] != "pending":
+            continue
+        if report.get("curation", {}).get(row["id"], {}).get("disposition") == "leave":
+            row.update(status="left", reason=report["curation"][row["id"]]["reason"])
+        elif (decision := _project_keep(report, row)) and type(decision.get("priority")) is int:
+            if _rank_identity(report, row) in admitted:
+                row.update(status="duplicate", reason="This Reel already supports the same project.")
+            else:
+                row.update(status="capacity_limited", reason="Passed project gate but did not fit this Reel's slots.")
+        elif ((decision := report.get("project_gate", {}).get(row["id"], {})).get("status") == "leave"
+              and decision.get("url") == row["link"].get("url")):
+            row.update(status="left", reason=decision["reason"])
+    return findings
+
+
+def select_finding(report: dict, finding_id: str, reason: str, *, for_skill: bool = False) -> dict:
+    """Return the full report with one admission, graph-only unless explicitly scoped to skills."""
+    if type(for_skill) is not bool:
+        raise ValueError("for_skill must be a boolean.")
+    if not _decision_reason(reason):
+        raise ValueError("Explain what this finding changes or clarifies in one printable line of at most 600 characters.")
+    findings = {row["id"]: (row, fingerprint) for row, fingerprint, _ in _bounded_reviews(report)}
+    if finding_id not in findings:
+        raise ValueError(f"Unknown finding ID: {finding_id}")
+    row, fingerprint = findings[finding_id]
+    if row["kind"] == "project" and not _project_keep(report, row):
+        raise ValueError(f"{finding_id} needs a keep verdict from curate-projects")
+    if for_skill and row["kind"] == "knowledge":
+        raise ValueError(f"{finding_id} is standalone knowledge and can only be admitted to the graph.")
+    if fingerprint is None:
+        raise ValueError(f"{finding_id} is ineligible: {row['reason']}")
+    admissions = {key: {"fingerprint": digest, "reason": finding["reason"], "for_skill": finding["for_skill"]}
+                  for key, (finding, digest) in findings.items() if finding["status"] == "admitted"}
+    if finding_id not in admissions and len(admissions) >= _FINDINGS_PER_REEL:
+        raise ValueError(f"At most {_FINDINGS_PER_REEL} findings may be admitted per Reel.")
+    admissions[finding_id] = {"fingerprint": fingerprint, "reason": reason.strip(), "for_skill": for_skill}
+    return {**report, "admissions": admissions}
+
+def _project_keep(report: dict, row: dict) -> dict | None:
+    decision = report.get("project_gate", {}).get(row["id"], {})
+    if (row.get("link") and decision.get("url") == row["link"].get("url")
+            and decision.get("status") == "keep" and _text(decision.get("capability"), 400)
+            and decision.get("evidence")):
+        return decision
+    return None
+
+def _rank_identity(report: dict, row: dict) -> str:
+    gate = _project_keep(report, row) or {}
+    return _project(gate.get("canonical_url") or row["link"]["url"])
+
+
+def rank_project_admissions(report: dict) -> None:
+    """Allocate Reel slots to ranked projects without displacing other or skill admissions."""
+    retained, ranked, identities = {}, [], set()
+    for row, fingerprint, _ in _bounded_reviews(report):
+        key = row["id"]
+        decision = _project_keep(report, row) if row["kind"] == "project" else None
+        priority = decision.get("priority") if decision else None
+        if row["status"] == "admitted" and (row["for_skill"] or type(priority) is not int):
+            retained[key] = report["admissions"][key]
+            if row["kind"] == "project":
+                identities.add(_rank_identity(report, row))
+        elif (fingerprint and type(priority) is int and decision
+              and report.get("curation", {}).get(key, {}).get("disposition") != "leave"):
+            ranked.append((-priority, _rank_identity(report, row), key, fingerprint, decision["reason"]))
+    for _, identity, key, fingerprint, reason in sorted(ranked):
+        if len(retained) >= _FINDINGS_PER_REEL:
+            break
+        if identity not in identities:
+            identities.add(identity)
+            retained[key] = {"fingerprint": fingerprint, "reason": reason, "for_skill": False}
+    report["admissions"] = retained
+
+
+
+
+def admitted_report(report: dict, *, for_skill: bool = False) -> dict:
+    """Project a full report onto current admissions, preserving original finding IDs."""
+    items, insights, knowledge, links, admissions = [], [], [], [], {}
+    for row, fingerprint, entry in _bounded_reviews(report):
+        if row["status"] != "admitted" or (for_skill and not row["for_skill"]):
+            continue
+        if row["kind"] == "project":
+            link = row["link"]
+            if decision := _project_keep(report, row):
+                entry = {**entry, "useful_for": decision["capability"], "inspected": True}
+                if url := _safe_url(decision.get("canonical_url")):
+                    link = {**link, "url": url}
+            items.append(entry)
+            links.append(link)
+        elif row["kind"] == "technique":
+            insights.append(entry)
+        else:
+            knowledge.append(entry)
+        admissions[row["id"]] = {"fingerprint": fingerprint, "reason": row["reason"], "for_skill": row["for_skill"]}
+    analysis = {**report["analysis"], "items": items, "insights": insights}
+    if "knowledge" in analysis:
+        analysis["knowledge"] = knowledge
+    return {**report, "analysis": analysis, "links": links, "admissions": admissions}
+
+
+class KnowledgeGraph:
+    def __init__(self, state: Path, *, read_only: bool = False):
+        self.path = state / "reviewed.sqlite3"
+        self.read_only = read_only
+
+    def __enter__(self):
+        if self.path.is_symlink():
+            raise RuntimeError("knowledge graph must not be symlinked")
+        empty = self.read_only and not self.path.exists()
+        if self.read_only and not empty:
+            self.db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+        else:
+            self.db = sqlite3.connect(":memory:" if empty else self.path)
+        self.db.row_factory = sqlite3.Row
+        try:
+            self.db.execute("PRAGMA foreign_keys=ON")
+            if not self.read_only or empty:
+                self.db.executescript(_SCHEMA)
+        except sqlite3.Error:
+            self.db.close()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.db.close()
+
+    def project_match(self, item: dict) -> tuple[dict | None, bool]:
+        """Return a unique recent alias as a lead; only matching purposes can bypass search."""
+        name = _name(item["name"])
+        if len(name) < 4:
+            return None, False
+        rows = self.db.execute(
+            "SELECT n.link, n.checked_at, a.detail FROM alias a JOIN node n ON n.id=a.node_id "
+            "WHERE a.name=? AND n.kind='project' AND n.checked_at>=?",
+            (name, int(time()) - _LINK_AGE),
+        ).fetchall()
+        matches = [row for row in rows if _same_purpose(item["useful_for"], row["detail"])]
+        if len(matches) == 1:
+            row = matches[0]
+            return {**json.loads(row["link"]), "via": "graph", "checked_at": row["checked_at"]}, True
+        if len(rows) == 1:
+            return json.loads(rows[0]["link"]), False
+        return None, False
+
+    def record(self, report: dict) -> dict:
+        report = admitted_report(report)
+        now = int(time())
+        reel, source = report["id"], report["url"]
+        created = reused = 0
+        with self.db:
+            old_keys = {row[0] for row in self.db.execute("SELECT node_id FROM evidence WHERE reel=?", (reel,))}
+            for item, link in zip(report["analysis"]["items"], report["links"], strict=True):
+                key = _project(link["url"])
+                old_keys.discard(key)
+                payload = {field: link[field] for field in ("status", "name", "url", "source_url", "reason")}
+                checked = link.get("checked_at", 0)
+                added = self._add(key, "project", link["name"], item["useful_for"], payload, checked, reel, source, now,
+                                  inspected=item.get("inspected", False))
+                created += added
+                reused += not added
+                for name in {_name(item["name"]), _name(link["name"])} - {""}:
+                    self.db.execute(
+                        "INSERT INTO alias VALUES (?, ?, ?, ?) ON CONFLICT(name,node_id) DO UPDATE SET seen_at=excluded.seen_at",
+                        (name, key, item["useful_for"], now),
+                    )
+                self.db.execute(
+                    "DELETE FROM alias WHERE name IN (SELECT name FROM alias WHERE node_id=? "
+                    "ORDER BY seen_at DESC, name LIMIT -1 OFFSET ?) AND node_id=?",
+                    (key, _MAX_SUPPORT, key),
+                )
+            for insight in report["analysis"]["insights"]:
+                key = _technique(insight)
+                old_keys.discard(key)
+                added = self._add(key, "technique", insight["title"], insight["instruction"],
+                                  None, 0, reel, source, now)
+                created += added
+                reused += not added
+            for entry in report["analysis"].get("knowledge", []):
+                key = _detail_key("knowledge", entry["detail"])
+                old_keys.discard(key)
+                added = self._add(key, "knowledge", entry["title"], entry["detail"], None, 0, reel, source, now)
+                created += added
+                reused += not added
+            self.db.executemany("DELETE FROM evidence WHERE node_id=? AND reel=?", [(key, reel) for key in old_keys])
+            stale = self.db.executemany(
+                "DELETE FROM node WHERE id=? AND NOT EXISTS (SELECT 1 FROM evidence WHERE node_id=node.id)",
+                [(key,) for key in old_keys],
+            ).rowcount
+            pruned = self._trim(_MAX_NODES, True)
+        return {"new_nodes": created, "existing_mentions": reused, "pruned_nodes": pruned,
+                "stale_nodes_removed": stale}
+
+    def _add(self, key, kind, label, detail, link, checked, reel, url, now, *, inspected=False) -> int:
+        added = self.db.execute(
+            "INSERT OR IGNORE INTO node VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (key, kind, label, detail, json.dumps(link) if link is not None else None, checked, now),
+        ).rowcount
+        if not added:
+            self.db.execute("UPDATE node SET seen_at=? WHERE id=?", (now, key))
+            if link is not None:
+                self.db.execute("UPDATE node SET link=?, checked_at=? WHERE id=? AND checked_at<?",
+                                (json.dumps(link), checked, key, checked))
+            if inspected:
+                self.db.execute("UPDATE node SET label=?, detail=? WHERE id=?", (label, detail, key))
+        self.db.execute("INSERT OR IGNORE INTO evidence VALUES (?, ?, ?, ?)", (key, reel, url, now))
+        self.db.execute(
+            "DELETE FROM evidence WHERE node_id=? AND reel IN (SELECT reel FROM evidence WHERE node_id=? "
+            "ORDER BY seen_at DESC, reel LIMIT -1 OFFSET ?)", (key, key, _MAX_SUPPORT),
+        )
+        return added
+
+    def _trim(self, keep: int, apply: bool) -> int:
+        excess = max(self.db.execute("SELECT count(*) FROM node").fetchone()[0] - keep, 0)
+        if apply and excess:
+            self.db.execute(
+                "DELETE FROM node WHERE id IN (SELECT n.id FROM node n LEFT JOIN evidence e ON e.node_id=n.id "
+                "GROUP BY n.id ORDER BY count(e.reel), n.seen_at, n.id LIMIT ?)", (excess,),
+            )
+        return excess
+
+    def prune(self, keep: int, apply: bool) -> dict:
+        if not 0 <= keep <= _MAX_NODES:
+            raise ValueError(f"--keep must be between 0 and {_MAX_NODES}")
+        with self.db:
+            count = self._trim(keep, apply)
+        return {"applied": apply, "kept_at_most": keep, "pruned" if apply else "would_prune": count,
+                "graph": self.stats()}
+
+    def stats(self) -> dict:
+        counts = dict(self.db.execute("SELECT kind, count(*) FROM node GROUP BY kind"))
+        return {"projects": counts.get("project", 0), "techniques": counts.get("technique", 0),
+                "knowledge": counts.get("knowledge", 0),
+                "evidence_edges": self.db.execute("SELECT count(*) FROM evidence").fetchone()[0],
+                "source_reels": self.db.execute("SELECT count(DISTINCT reel) FROM evidence").fetchone()[0],
+                "node_limit": _MAX_NODES, "evidence_per_node": _MAX_SUPPORT,
+                "findings_per_reel": _FINDINGS_PER_REEL}
+
+    def find(self, query: str) -> dict:
+        terms = _terms(query)
+        if not terms or len(query) > 240:
+            raise ValueError("query must contain a search term and be at most 240 characters")
+        matches = []
+        for row in self.db.execute("SELECT id,kind,label,detail,link FROM node"):
+            score = 2 * len(terms & _terms(row["label"])) + len(terms & _terms(row["detail"]))
+            if score:
+                matches.append((score, row["id"], row))
+        results = []
+        for _, key, row in sorted(matches, reverse=True)[:6]:
+            sources = [dict(edge) for edge in self.db.execute(
+                "SELECT reel AS id,url FROM evidence WHERE node_id=? ORDER BY seen_at DESC,reel", (key,),
+            )]
+            neighbors = [dict(edge) for edge in self.db.execute(
+                "SELECT n.id,n.kind,n.label,count(*) AS shared_sources FROM evidence a "
+                "JOIN evidence b ON a.reel=b.reel AND a.node_id<>b.node_id JOIN node n ON n.id=b.node_id "
+                "WHERE a.node_id=? GROUP BY n.id ORDER BY shared_sources DESC,n.id LIMIT 4", (key,),
+            )]
+            detail = row["detail"]
+            results.append({**dict(row), "detail": detail[:320] + ("…" if len(detail) > 320 else ""),
+                            "link": json.loads(row["link"]) if row["link"] else None,
+                            "sources": sources, "neighbors": neighbors})
+        return {"query": query, "matches": results, "total_matches": len(matches)}
+
+
+def curate(reports: list[dict]) -> list[dict]:
+    """Deduplicate only the findings explicitly admitted from each full report."""
+    known_projects, known_techniques = {}, set()
+    selected = []
+    for report in reports:
+        report = admitted_report(report, for_skill=True)
+        analysis = report["analysis"]
+        items, links, insights, admissions = [], [], [], {}
+        project_ids = (key for key in report["admissions"] if key.startswith("p"))
+        for finding_id, item, link in zip(project_ids, analysis["items"], report["links"], strict=True):
+            key = _project(link["url"])
+            detail = item["useful_for"]
+            purposes = known_projects.setdefault(key, [])
+            if any(detail == prior or _same_purpose(detail, prior) for prior in purposes):
+                continue
+            purposes.append(detail)
+            items.append({**item, "name": link["name"]})
+            links.append(link)
+            admissions[finding_id] = report["admissions"][finding_id]
+        technique_ids = (key for key in report["admissions"] if key.startswith("t"))
+        for finding_id, insight in zip(technique_ids, analysis["insights"], strict=True):
+            key = _technique(insight)
+            if key not in known_techniques:
+                known_techniques.add(key)
+                insights.append(insight)
+                admissions[finding_id] = report["admissions"][finding_id]
+        if items or insights:
+            selected.append({**report, "analysis": {**analysis, "items": items, "insights": insights},
+                             "links": links, "admissions": admissions})
+    if not selected:
+        raise ValueError("Selected reports contain no findings admitted for skill use. Explicitly admit a project or technique for skills before drafting.")
+    return selected
+
+
+def skill_catalog(active: list[dict], roots: list[Path], name: str, trigger: str) -> list[dict]:
+    """Block hard collisions; send only the closest existing metadata to the drafter."""
+    catalog = list(active)
+    for root in roots:
+        if not root.is_dir():
+            raise ValueError(f"existing skill directory is not readable: {root}")
+        for path in sorted(root.glob("*/SKILL.md")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            with path.open(encoding="utf-8") as stream:
+                metadata = stream.read(4096).split("\n---", 1)[0]
+            match_name = re.search(r"(?m)^name:\s*['\"]?([a-z0-9]+(?:-[a-z0-9]+)*)['\"]?\s*$", metadata)
+            desc = re.search(r"(?m)^description:[ \t]*(?:[>|][-+]?\n)?([\s\S]+?)(?=\n[\w-]+:|\Z)", metadata)
+            if metadata.startswith("---\n") and match_name:
+                catalog.append({"name": match_name[1], "description": " ".join(desc[1].strip(' \"\'\n').split())[:300] if desc else "",
+                                "path": str(path)})
+    tokens = _terms(trigger) - {"when"}
+    nearest = []
+    for entry in catalog:
+        existing = _terms(entry["description"]) - {"when"}
+        if entry["name"] == name or (len(tokens) >= 2 and tokens == existing):
+            raise ValueError(f"existing skill already covers this name or trigger: {entry['name']}")
+        score = len(tokens & existing)
+        if score or entry in active:
+            nearest.append((score, entry["name"], entry))
+    return [row[2] for row in sorted(nearest, key=lambda row: (-row[0], row[1]))[:8]]
