@@ -1,6 +1,26 @@
 # ig-sync
 
-Turn Instagram Saved Reels into a local, searchable knowledge graph and reviewable agent skills. The package also provides `yt-cortex` for YouTube captions.
+[![CI](https://github.com/omid511/ig-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/omid511/ig-sync/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+Turn Instagram Saved Reels (and YouTube playlists via `yt-cortex`) into a local, searchable knowledge graph and reviewable agent skills — with resumable downloads, strict model-budget guards, and human-in-the-loop admission gates.
+
+```mermaid
+flowchart LR
+    A[Saved Reels / YouTube] --> B[Chrome CDP Scan]
+    B --> C[Resumable Media & Whisper ASR]
+    C --> D[Multimodal Evidence Extraction]
+    D --> E[Official Source Verification Gate]
+    E --> F[Human Review & Shortlist]
+    F --> G[Local Knowledge Graph & Agent Skills]
+```
+
+### Key Engineering Properties
+- **Local-first & resumable:** Checkpointed per-item downloads, HTTP 429 cooldown persistence, and crash-safe state.
+- **Metered & budget-bounded:** Persistent per-run launch, token, and estimated-dollar caps (`--usage-run`) that fail closed on quota errors.
+- **Evidence-gated admissions:** Separate tool-free usefulness gate corroborates official project docs before anything enters the graph or skill drafts.
+- **Verified offline:** 35 stdlib unit tests covering Chrome CDP scanning, OpenAI/Brave transport bounds, budget latching, recovery, and review workflows.
 
 ## Install `ig-sync`
 
