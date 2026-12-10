@@ -1,10 +1,14 @@
-# ig-sync
+# Saved Media to Reviewable Knowledge
 
 [![CI](https://github.com/omid511/ig-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/omid511/ig-sync/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Turn Instagram Saved Reels (and YouTube playlists via `yt-cortex`) into a local, searchable knowledge graph and reviewable agent skills — with resumable downloads, strict model-budget guards, and human-in-the-loop admission gates.
+
+[![A synthetic finding reviewed and marked for a skill draft](docs/demo.webp)](https://github.com/omid511/ig-sync/releases/download/v0.1.0/demo.mp4)
+
+[Watch the demo (MP4)](https://github.com/omid511/ig-sync/releases/download/v0.1.0/demo.mp4) · The walkthrough uses an isolated synthetic finding, not a live Instagram or YouTube session.
 
 ```mermaid
 flowchart LR
