@@ -68,6 +68,22 @@ class ReviewCLI(unittest.TestCase):
         self.assertEqual(self.cli('graph', 'stats')['techniques'], 0)
         self.assertEqual(self.cli('show', 'trial')['analysis']['insights'][0]['title'], 'Load a narrow guide on demand')
 
+    def test_can_admit_more_than_three_techniques_on_a_dense_reel(self):
+        report_path = self.state / 'posts' / 'trial' / 'report.json'
+        report = json.loads(report_path.read_text())
+        report['analysis']['insights'] = [
+            {
+                'title': f'Technique {i}',
+                'instruction': f'Apply concrete design rule {i}.',
+                'evidence': {'source': 'caption', 'quote': f'Rule {i}.', 'frame': None},
+            }
+            for i in range(1, 6)
+        ]
+        report_path.write_text(json.dumps(report))
+        for i in range(1, 6):
+            self.cli('review', 'trial', '--keep', f't{i}', '--for-skill', '--why', f'Useful rule {i}')
+        self.assertEqual(self.cli('graph', 'stats')['techniques'], 5)
+
 
 if __name__ == '__main__':
     unittest.main()

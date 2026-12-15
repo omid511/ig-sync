@@ -174,6 +174,28 @@ class CompactGraphIndexTest(unittest.TestCase):
             add("strong", "project", "Cloud upload options guide", "Document it", "unrelated")
             self.assertEqual(find(), ["strong"])
 
+    def test_explicit_compact_find_supports_single_keyword_and_distinctive_label_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary, KnowledgeGraph(Path(temporary)) as graph:
+            with graph.db:
+                graph._add("res1", "technique", "Tailor a resume to a role",
+                           "Match job description keywords.", None, 0, "r1", "https://example.test/1", 1)
+                graph._add("res2", "technique", "Check resume readability",
+                           "Run an ATS and hiring-manager review.", None, 0, "r2", "https://example.test/2", 2)
+                graph._add("other", "technique", "Build an iOS app",
+                           "Compile and deploy to device.", None, 0, "r3", "https://example.test/3", 3)
+
+            # Single-keyword brief search works instead of returning [].
+            single = graph.find("resume", compact=True)["matches"]
+            self.assertEqual({m["id"] for m in single}, {"res1", "res2"})
+
+            # Multi-word query with generic action verb ("build") + distinctive topic ("resume")
+            # falls back to distinctive label hits without matching unrelated "Build ..." nodes.
+            multi = graph.find("build a resume PDF", compact=True)["matches"]
+            self.assertEqual({m["id"] for m in multi}, {"res1", "res2"})
+
+            # Preflight (related_sources != None) remains strict and does not trigger single-term fallback.
+            self.assertEqual(graph.find("build a resume PDF", compact=True, related_sources=frozenset())["matches"], [])
+
 
 if __name__ == '__main__':
     unittest.main()

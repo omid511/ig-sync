@@ -143,6 +143,32 @@ class ProjectGateTest(TestCase):
         self.assertEqual(self.cli('graph', 'stats')['projects'], 3)
         self.assertNotIn('Project 0', [row['label'] for row in self.cli('graph', 'find', 'Project')['matches']])
 
+    def test_dense_roundup_admits_high_priority_projects_beyond_three(self):
+        path = self.state / 'posts' / 'reel' / 'report.json'
+        report = read_json(path)
+        items, links, facts, verdicts = [], [], [], []
+        for index, priority in enumerate((4, 3, 5, 3, 4, 2)):
+            name, url = f'Toolkit {index}', f'https://toolkit-{index}.dev/'
+            items.append(report['analysis']['items'][0] | {'name': name})
+            links.append(report['links'][0] | {'name': name, 'url': url, 'source_url': url})
+            facts.append([{'url': url, 'quote': self.quote}])
+            verdicts.append({'index': index, 'status': 'keep', 'reason': f'Strong toolkit reference {index}.',
+                             'capability': 'Build motion scenes.', 'priority': priority})
+        report['analysis']['items'], report['links'] = items, links
+        write_report(path, report)
+        with patch('ig_sync.inspect_projects', side_effect=[facts[:4], facts[4:]]), patch(
+                'ig_project._omp', side_effect=[
+                    json.dumps({'items': verdicts[:4]}),
+                    json.dumps({'items': [{**v, 'index': i} for i, v in enumerate(verdicts[4:])]}),
+                ]):
+            self.cli('curate-projects', 'reel')
+            result = self.cli('curate-projects', 'reel')
+        self.assertEqual({row['finding']: row['status'] for row in result['admissions']}, {
+            'p1': 'admitted', 'p2': 'admitted', 'p3': 'admitted',
+            'p4': 'admitted', 'p5': 'admitted', 'p6': 'capacity_limited',
+        })
+        self.assertEqual(self.cli('graph', 'stats')['projects'], 5)
+
     def test_verified_source_quote_skips_redundant_inspection_search(self):
         path = self.state / 'posts' / 'reel' / 'report.json'
         report = read_json(path)

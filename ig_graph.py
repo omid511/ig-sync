@@ -11,13 +11,18 @@ from pathlib import Path
 from time import time
 from urllib.parse import urlsplit
 
-_MAX_NODES = 384
+_MAX_NODES = 1024
 _MAX_SUPPORT = 4
-_FINDINGS_PER_REEL = 3
+_FINDINGS_PER_REEL = 16
+_BASE_PROJECT_SLOTS = 3
+_OVERFLOW_MIN_PRIORITY = 3
 _LINK_AGE = 90 * 86400
 _STOP = set("a an and are as at be by for from in is it of on or that the their this to use using with you your".split())
 _CONVERSATIONAL_TERMS = _STOP | frozenset(
     "agent agents advice calls could current have how just keep must need one only our should tool tools want what when which why will without would".split()
+)
+_GENERIC_FALLBACK_TERMS = frozenset(
+    "add app build check code create deploy file find fix get guide help list make open project run set show start stop task test view workflow write".split()
 )
 _TASK_BREAK = re.compile(r"[.!?;]\s+|\n+|(?:,\s*|\s+)(?:(?:and )?then|and also|also)\s+", re.IGNORECASE)
 _QUERY_EXCLUSION = re.compile(
@@ -254,7 +259,10 @@ def review_findings(report: dict) -> list[dict]:
             if _rank_identity(report, row) in admitted:
                 row.update(status="duplicate", reason="This Reel already supports the same project.")
             else:
-                row.update(status="capacity_limited", reason="Passed project gate but did not fit this Reel's slots.")
+                reason = ("Passed project gate with low overflow priority; did not fit this Reel's slots."
+                          if decision.get("priority", 0) < _OVERFLOW_MIN_PRIORITY
+                          else "Passed project gate but did not fit this Reel's slots.")
+                row.update(status="capacity_limited", reason=reason)
         elif ((decision := report.get("project_gate", {}).get(row["id"], {})).get("status") == "leave"
               and decision.get("url") == row["link"].get("url")):
             row.update(status="left", reason=decision["reason"])
@@ -313,8 +321,11 @@ def rank_project_admissions(report: dict) -> None:
         elif (fingerprint and type(priority) is int and decision
               and report.get("curation", {}).get(key, {}).get("disposition") != "leave"):
             ranked.append((-priority, _rank_identity(report, row), key, fingerprint, decision["reason"]))
-    for _, identity, key, fingerprint, reason in sorted(ranked):
+    for neg_priority, identity, key, fingerprint, reason in sorted(ranked):
+        priority = -neg_priority
         if len(retained) >= _FINDINGS_PER_REEL:
+            break
+        if len(retained) >= _BASE_PROJECT_SLOTS and priority < _OVERFLOW_MIN_PRIORITY:
             break
         if identity not in identities:
             identities.add(identity)
@@ -518,9 +529,11 @@ class KnowledgeGraph:
                 "evidence_edges": self.db.execute("SELECT count(*) FROM evidence").fetchone()[0],
                 "source_reels": self.db.execute("SELECT count(DISTINCT reel) FROM evidence").fetchone()[0],
                 "node_limit": _MAX_NODES, "evidence_per_node": _MAX_SUPPORT,
-                "findings_per_reel": _FINDINGS_PER_REEL}
+                "findings_per_reel": _FINDINGS_PER_REEL,
+                "base_project_slots": _BASE_PROJECT_SLOTS,
+                "overflow_min_priority": _OVERFLOW_MIN_PRIORITY}
 
-    def _compact_rows(self, terms: set[str], exact: str):
+    def _compact_rows(self, terms: set[str], exact: str, *, min_hits: int = 2):
         if not self.db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='compact_cache_v1'"
         ).fetchone():
@@ -528,14 +541,32 @@ class KnowledgeGraph:
         return self.db.execute(
             """WITH candidates AS (
                    SELECT node_id FROM json_each(?) q CROSS JOIN compact_posting_v1 p WHERE p.term=q.value
-                   GROUP BY node_id HAVING count(*) >= 2 OR max(p.term = ?)
+                   GROUP BY node_id HAVING count(*) >= ? OR max(p.term = ?)
                )
                SELECT n.id,n.kind,n.label,n.detail,n.link,c.terms AS cached
                FROM node n LEFT JOIN compact_cache_v1 c ON c.node_id=n.id
                LEFT JOIN candidates m ON m.node_id=n.id
                WHERE c.node_id IS NULL OR m.node_id IS NOT NULL""",
-            (json.dumps([*terms, exact]), exact),
+            (json.dumps([*terms, exact]), min_hits, exact),
         )
+
+    def _distinctive_terms(self, terms: set[str]) -> set[str]:
+        if len(terms) <= 1:
+            return set(terms)
+        candidates = terms - _GENERIC_FALLBACK_TERMS
+        if not candidates:
+            return set()
+        if not self.db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='compact_posting_v1'"
+        ).fetchone():
+            return candidates
+        total = self.db.execute("SELECT count(*) FROM node").fetchone()[0]
+        max_df = max(12, total // 10)
+        counts = dict(self.db.execute(
+            "SELECT p.term, count(*) FROM json_each(?) q JOIN compact_posting_v1 p ON p.term=q.value GROUP BY p.term",
+            (json.dumps(sorted(candidates)),),
+        ))
+        return {term for term in candidates if 0 < counts.get(term, 0) <= max_df}
 
     def find(self, query: str, *, compact: bool = False,
              related_sources: set[str] | None = None, fallback: bool = False) -> dict:
@@ -557,40 +588,52 @@ class KnowledgeGraph:
         matches = []
         # Candidate postings include both raw and exclusion-aware terms; rescore the right view.
         exact_key = _label_key(query_words) if compact else ""
-        rows = (self._compact_rows(terms, exact_key) if compact else
-                self.db.execute("SELECT id,kind,label,detail,link FROM node"))
-        for row in rows:
-            cached = row["cached"] if compact else None
-            if cached is not None:
-                labels, raw, scoped, exact_label = json.loads(cached)
-                label_terms = set(labels)
-                detail_terms = set(scoped if exclusions and scoped is not None else raw)
-                exact = exact_key == exact_label
-            else:
-                label_terms = terms_for(row["label"])
-                detail = _query_parts(row["detail"])[0] if exclusions else row["detail"]
-                detail_terms = terms_for(detail)
-                exact = compact and query_words == _words(row["label"])
-            label_hits = terms & label_terms
-            detail_hits = terms & detail_terms
-            hits = label_hits | detail_hits
-            distinct = len(hits)
-            if compact and not exact and distinct < 2:
-                continue
-            if exclusions:
-                evidence = _exclusion_terms(label_terms | detail_terms)
-                name = _exclusion_terms(label_terms)
-                if any(part == name or (part <= evidence and (len(part) > 1 or not part <= positive_scope))
-                       for part in exclusions):
+
+        def _scan(scan_terms: set[str], *, min_hits: int, require_label: bool = False) -> list:
+            found = []
+            rows = (self._compact_rows(scan_terms, exact_key, min_hits=min_hits) if compact else
+                    self.db.execute("SELECT id,kind,label,detail,link FROM node"))
+            for row in rows:
+                cached = row["cached"] if compact else None
+                if cached is not None:
+                    labels, raw, scoped, exact_label = json.loads(cached)
+                    label_terms = set(labels)
+                    detail_terms = set(scoped if exclusions and scoped is not None else raw)
+                    exact = exact_key == exact_label
+                else:
+                    label_terms = terms_for(row["label"])
+                    detail = _query_parts(row["detail"])[0] if exclusions else row["detail"]
+                    detail_terms = terms_for(detail)
+                    exact = compact and query_words == _words(row["label"])
+                label_hits = scan_terms & label_terms
+                detail_hits = scan_terms & detail_terms
+                hits = label_hits | detail_hits
+                distinct = len(hits)
+                if compact and not exact and distinct < min_hits:
                     continue
-            score = 2 * len(label_hits) + len(detail_hits)
-            if scopes and not exact:
-                score, distinct = max((2 * len(scope & label_hits) + len(scope & detail_hits),
-                                       len(scope & hits)) for scope in scopes)
-                if distinct < 2:
+                if require_label and not exact and not label_hits:
                     continue
-            if exact or score:
-                matches.append((exact, score, row["id"], distinct, row))
+                if exclusions:
+                    evidence = _exclusion_terms(label_terms | detail_terms)
+                    name = _exclusion_terms(label_terms)
+                    if any(part == name or (part <= evidence and (len(part) > 1 or not part <= positive_scope))
+                           for part in exclusions):
+                        continue
+                score = 2 * len(label_hits) + len(detail_hits)
+                if scopes and not exact:
+                    score, distinct = max((2 * len(scope & label_hits) + len(scope & detail_hits),
+                                           len(scope & hits)) for scope in scopes)
+                    if distinct < min_hits:
+                        continue
+                if exact or score:
+                    found.append((exact, score, row["id"], distinct, row))
+            return found
+
+        matches = _scan(terms, min_hits=2 if compact else 1)
+        if compact and related_sources is None and not matches and not exclusions and terms:
+            focused = self._distinctive_terms(terms)
+            if focused:
+                matches = _scan(focused, min_hits=1, require_label=len(terms) > 1)
         results = []
         limit = 4 if compact else 6
         eligible = 0
