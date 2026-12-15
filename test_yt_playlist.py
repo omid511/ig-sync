@@ -1,6 +1,8 @@
 import json
+import sys
+from types import ModuleType
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import ig_chrome
 
@@ -51,9 +53,22 @@ class PlaylistDiscoveryTest(TestCase):
             {"targetId": "temporary"}, {"sessionId": "dedicated"}, {"result": {"value": "Chrome/150.0"}},
             {}, {"result": {"value": grid({"id": FIRST, "caption": " One "})}}, {"success": True},
         ])
-        with patch.object(ig_chrome, "_loopback_json", side_effect=[version, targets]), patch(
-            "websockets.sync.client.connect"
-        ) as connect:
+        connect = MagicMock()
+        ws_mod = ModuleType("websockets")
+        ws_exc = ModuleType("websockets.exceptions")
+        ws_exc.WebSocketException = Exception
+        ws_sync = ModuleType("websockets.sync")
+        ws_client = ModuleType("websockets.sync.client")
+        ws_client.connect = connect
+        fake_ws = {
+            "websockets": ws_mod,
+            "websockets.exceptions": ws_exc,
+            "websockets.sync": ws_sync,
+            "websockets.sync.client": ws_client,
+        }
+        with patch.object(ig_chrome, "_loopback_json", side_effect=[version, targets]), patch.dict(
+            sys.modules, fake_ws
+        ):
             ws = connect.return_value.__enter__.return_value
             commands = []
             ws.send.side_effect = lambda value: commands.append(json.loads(value))
