@@ -11,13 +11,22 @@ from pathlib import Path
 from time import time
 from urllib.parse import urlsplit
 
-from ig_enrich import _safe_url, _text
-
 _MAX_NODES = 384
 _MAX_SUPPORT = 4
 _FINDINGS_PER_REEL = 3
 _LINK_AGE = 90 * 86400
 _STOP = set("a an and are as at be by for from in is it of on or that the their this to use using with you your".split())
+_CONVERSATIONAL_TERMS = _STOP | frozenset(
+    "agent agents advice calls could current have how just keep must need one only our should tool tools want what when which why will without would".split()
+)
+_TASK_BREAK = re.compile(r"[.!?;]\s+|\n+|(?:,\s*|\s+)(?:(?:and )?then|and also|also)\s+", re.IGNORECASE)
+_QUERY_EXCLUSION = re.compile(
+    r"(?:(?:^|(?<=[.!?;,\n]))\s*|\s+but\s+)"
+    r"(?:not\s+(?!only\b|just\b|necessarily\b)|exclud(?:e|ing)\s+"
+    r"|(?:do not|don['’]t)\s+(?:include|recommend|suggest|use)\s+)([^.!?;,\n]+)",
+    re.IGNORECASE,
+)
+_COLLABORATION = re.compile(r"\bcollaborat(?:e[ds]?|ing|ion|ive(?:ly)?)\b", re.IGNORECASE)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS node (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL,
@@ -36,6 +45,28 @@ CREATE TABLE IF NOT EXISTS alias (
 CREATE INDEX IF NOT EXISTS alias_node ON alias(node_id);
 """
 
+# Bump the cache schema version when compact normalization changes.
+_COMPACT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS compact_cache_v1 (node_id TEXT PRIMARY KEY, terms TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS compact_posting_v1 (
+    term TEXT NOT NULL, node_id TEXT NOT NULL, PRIMARY KEY (term, node_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS compact_posting_node_v1 ON compact_posting_v1(node_id);
+"""
+for _event, _ids, _when in (
+    ("INSERT", "(NEW.id)", ""),
+    ("UPDATE OF id, label, detail", "(OLD.id, NEW.id)",
+     "WHEN OLD.id IS NOT NEW.id OR OLD.label IS NOT NEW.label OR OLD.detail IS NOT NEW.detail"),
+    ("DELETE", "(OLD.id)", ""),
+):
+    _COMPACT_SCHEMA += f"""
+    CREATE TRIGGER IF NOT EXISTS compact_invalidate_{_event.split()[0].lower()}_v1
+    AFTER {_event} ON node {_when} BEGIN
+        DELETE FROM compact_cache_v1 WHERE node_id IN {_ids};
+        DELETE FROM compact_posting_v1 WHERE node_id IN {_ids};
+    END;
+    """
+
 
 def _words(text: str) -> list[str]:
     return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())
@@ -47,6 +78,55 @@ def _name(text: str) -> str:
 
 def _terms(text: str) -> set[str]:
     return {word for word in _words(text) if len(word) >= 3 and word not in _STOP}
+
+
+def _query_parts(query: str) -> tuple[str, list[str]]:
+    exclusions = _QUERY_EXCLUSION.findall(query)
+    return (_QUERY_EXCLUSION.sub(" ", query) if exclusions else query), exclusions
+
+
+def _compact_terms(text: str) -> set[str]:
+    # Keep domain compounds intact, but let a bare platform match a "-based" qualifier.
+    text = text.casefold()
+    text = re.sub(r"\b(?:s3[- ]compatib(?:le|ility)|(?:speaks?|supports?|compatible with) s3)\b",
+                  "s3compatible", text)
+    text = re.sub(r"\bobject store\b", "object storage", text)
+    text = re.sub(r"\bpostgres\b", "postgresql", text)
+    text = re.sub(r"\bscale to zero\b", "scale-to-zero", text)
+    text = re.sub(r"\bcommand line\b", "command-line", text)
+    text = re.sub(r"\b(animation|download)s\b", r"\1", text)
+    text = re.sub(r"\boutbound (?:data )?transfer\b", "egress", text)
+    text = re.sub(r"\bfees\b", "fee", text)
+    text = _COLLABORATION.sub("collaboration", text)
+    text = re.sub(r"(?<=\w)-(?:based|looking)\b", "", text)
+    terms = _terms(re.sub(r"(?<=\w)-(?=\w)", "", text)) - _CONVERSATIONAL_TERMS
+    if "edit" in terms and ("together" in terms or "at the same time" in text):
+        terms.add("collaboration")
+    return terms
+
+
+def _exclusion_terms(terms: set[str]) -> set[str]:
+    return {term[:-3] + "y" if len(term) > 4 and term.endswith("ies")
+            else term[:-1] if len(term) > 4 and term.endswith("s") and not term.endswith(("ss", "us"))
+            else term for term in terms}
+
+
+def _label_key(words: list[str]) -> str:
+    return ":" + " ".join(words)
+
+
+def _cache_compact_terms(db: sqlite3.Connection, key: str, label: str, detail: str) -> None:
+    label_terms = _compact_terms(label)
+    detail_terms = _compact_terms(detail)
+    stripped = _query_parts(detail)[0]
+    scoped_terms = detail_terms if stripped == detail else _compact_terms(stripped)
+    exact = _label_key(_words(label))
+    payload = (sorted(label_terms), sorted(detail_terms),
+               sorted(scoped_terms) if scoped_terms != detail_terms else None, exact)
+    db.execute("INSERT INTO compact_cache_v1 VALUES (?, ?)",
+               (key, json.dumps(payload, separators=(",", ":"))))
+    db.executemany("INSERT INTO compact_posting_v1 VALUES (?, ?)",
+                   ((term, key) for term in {*label_terms, *detail_terms, *scoped_terms, exact}))
 
 
 def _same_purpose(left: str, right: str) -> bool:
@@ -83,6 +163,8 @@ def _decision_reason(value: object) -> bool:
 
 
 def _valid_citation(value: object) -> bool:
+    from ig_enrich import _text
+
     if not isinstance(value, dict) or value.keys() != {"source", "quote", "frame"} or not _text(value["quote"], 600):
         return False
     source, frame = value["source"], value["frame"]
@@ -92,6 +174,8 @@ def _valid_citation(value: object) -> bool:
 
 
 def _reviews(report: dict):
+    from ig_enrich import _safe_url, _text
+
     analysis = report["analysis"]
     admissions = report.get("admissions")
     if not isinstance(admissions, dict):
@@ -201,6 +285,8 @@ def select_finding(report: dict, finding_id: str, reason: str, *, for_skill: boo
     return {**report, "admissions": admissions}
 
 def _project_keep(report: dict, row: dict) -> dict | None:
+    from ig_enrich import _text
+
     decision = report.get("project_gate", {}).get(row["id"], {})
     if (row.get("link") and decision.get("url") == row["link"].get("url")
             and decision.get("status") == "keep" and _text(decision.get("capability"), 400)
@@ -240,6 +326,8 @@ def rank_project_admissions(report: dict) -> None:
 
 def admitted_report(report: dict, *, for_skill: bool = False) -> dict:
     """Project a full report onto current admissions, preserving original finding IDs."""
+    from ig_enrich import _safe_url
+
     items, insights, knowledge, links, admissions = [], [], [], [], {}
     for row, fingerprint, entry in _bounded_reviews(report):
         if row["status"] != "admitted" or (for_skill and not row["for_skill"]):
@@ -264,6 +352,8 @@ def admitted_report(report: dict, *, for_skill: bool = False) -> dict:
 
 
 class KnowledgeGraph:
+    supports_fallback = True
+
     def __init__(self, state: Path, *, read_only: bool = False):
         self.path = state / "reviewed.sqlite3"
         self.read_only = read_only
@@ -281,6 +371,8 @@ class KnowledgeGraph:
             self.db.execute("PRAGMA foreign_keys=ON")
             if not self.read_only or empty:
                 self.db.executescript(_SCHEMA)
+            if not self.read_only:
+                self.db.executescript(_COMPACT_SCHEMA)
         except sqlite3.Error:
             self.db.close()
             raise
@@ -288,6 +380,21 @@ class KnowledgeGraph:
 
     def __exit__(self, *_):
         self.db.close()
+
+    def _backfill_compact_terms(self) -> None:
+        """Rebuild the cache on an existing graph without changing graph data."""
+        if self.path.is_symlink():
+            raise RuntimeError("knowledge graph must not be symlinked")
+        db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True)
+        try:
+            with db:
+                db.executescript("BEGIN IMMEDIATE;\n" + _COMPACT_SCHEMA)
+                db.execute("DELETE FROM compact_posting_v1")
+                db.execute("DELETE FROM compact_cache_v1")
+                for key, label, detail in db.execute("SELECT id,label,detail FROM node"):
+                    _cache_compact_terms(db, key, label, detail)
+        finally:
+            db.close()
 
     def project_match(self, item: dict) -> tuple[dict | None, bool]:
         """Return a unique recent alias as a lead; only matching purposes can bypass search."""
@@ -360,13 +467,26 @@ class KnowledgeGraph:
             "INSERT OR IGNORE INTO node VALUES (?, ?, ?, ?, ?, ?, ?)",
             (key, kind, label, detail, json.dumps(link) if link is not None else None, checked, now),
         ).rowcount
+        refreshed = added
         if not added:
             self.db.execute("UPDATE node SET seen_at=? WHERE id=?", (now, key))
             if link is not None:
                 self.db.execute("UPDATE node SET link=?, checked_at=? WHERE id=? AND checked_at<?",
                                 (json.dumps(link), checked, key, checked))
             if inspected:
-                self.db.execute("UPDATE node SET label=?, detail=? WHERE id=?", (label, detail, key))
+                refreshed = self.db.execute(
+                    "UPDATE node SET label=?, detail=? WHERE id=? AND (label IS NOT ? OR detail IS NOT ?)",
+                    (label, detail, key, label, detail),
+                ).rowcount
+        if refreshed:
+            _cache_compact_terms(self.db, key, label, detail)
+        else:
+            missing = self.db.execute(
+                "SELECT label,detail FROM node WHERE id=? AND NOT EXISTS "
+                "(SELECT 1 FROM compact_cache_v1 WHERE node_id=?)", (key, key),
+            ).fetchone()
+            if missing is not None:
+                _cache_compact_terms(self.db, key, missing["label"], missing["detail"])
         self.db.execute("INSERT OR IGNORE INTO evidence VALUES (?, ?, ?, ?)", (key, reel, url, now))
         self.db.execute(
             "DELETE FROM evidence WHERE node_id=? AND reel IN (SELECT reel FROM evidence WHERE node_id=? "
@@ -400,30 +520,131 @@ class KnowledgeGraph:
                 "node_limit": _MAX_NODES, "evidence_per_node": _MAX_SUPPORT,
                 "findings_per_reel": _FINDINGS_PER_REEL}
 
-    def find(self, query: str) -> dict:
-        terms = _terms(query)
-        if not terms or len(query) > 240:
+    def _compact_rows(self, terms: set[str], exact: str):
+        if not self.db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='compact_cache_v1'"
+        ).fetchone():
+            return self.db.execute("SELECT id,kind,label,detail,link,NULL AS cached FROM node")
+        return self.db.execute(
+            """WITH candidates AS (
+                   SELECT node_id FROM json_each(?) q CROSS JOIN compact_posting_v1 p WHERE p.term=q.value
+                   GROUP BY node_id HAVING count(*) >= 2 OR max(p.term = ?)
+               )
+               SELECT n.id,n.kind,n.label,n.detail,n.link,c.terms AS cached
+               FROM node n LEFT JOIN compact_cache_v1 c ON c.node_id=n.id
+               LEFT JOIN candidates m ON m.node_id=n.id
+               WHERE c.node_id IS NULL OR m.node_id IS NOT NULL""",
+            (json.dumps([*terms, exact]), exact),
+        )
+
+    def find(self, query: str, *, compact: bool = False,
+             related_sources: set[str] | None = None, fallback: bool = False) -> dict:
+        """Find reviewed nodes; opt in to one unambiguous weak lead in source-aware compact mode."""
+        terms_for = _compact_terms if compact else _terms
+        if (len(query) > 240 and related_sources is None) or (not compact and not terms_for(query)):
             raise ValueError("query must contain a search term and be at most 240 characters")
+        positive, excluded = _query_parts(query)
+        query_words = _words(positive) if compact else []
+        if compact and not query_words:
+            return {"query": query, "matches": [], "total_matches": 0}
+        terms = terms_for(positive)
+        scopes = {frozenset(terms_for(clause)) for clause in _TASK_BREAK.split(positive)} if len(query) > 240 else ()
+        exclusions = [part for clause in excluded for option in re.split(r"\bor\b", clause, flags=re.I)
+                      if (part := _exclusion_terms(terms_for(option)))]
+        positive_scope = _exclusion_terms(terms) if exclusions else set()
+        if compact:
+            terms.difference_update(("before", "after", "can", "into", "them"))
         matches = []
-        for row in self.db.execute("SELECT id,kind,label,detail,link FROM node"):
-            score = 2 * len(terms & _terms(row["label"])) + len(terms & _terms(row["detail"]))
-            if score:
-                matches.append((score, row["id"], row))
+        # Candidate postings include both raw and exclusion-aware terms; rescore the right view.
+        exact_key = _label_key(query_words) if compact else ""
+        rows = (self._compact_rows(terms, exact_key) if compact else
+                self.db.execute("SELECT id,kind,label,detail,link FROM node"))
+        for row in rows:
+            cached = row["cached"] if compact else None
+            if cached is not None:
+                labels, raw, scoped, exact_label = json.loads(cached)
+                label_terms = set(labels)
+                detail_terms = set(scoped if exclusions and scoped is not None else raw)
+                exact = exact_key == exact_label
+            else:
+                label_terms = terms_for(row["label"])
+                detail = _query_parts(row["detail"])[0] if exclusions else row["detail"]
+                detail_terms = terms_for(detail)
+                exact = compact and query_words == _words(row["label"])
+            label_hits = terms & label_terms
+            detail_hits = terms & detail_terms
+            hits = label_hits | detail_hits
+            distinct = len(hits)
+            if compact and not exact and distinct < 2:
+                continue
+            if exclusions:
+                evidence = _exclusion_terms(label_terms | detail_terms)
+                name = _exclusion_terms(label_terms)
+                if any(part == name or (part <= evidence and (len(part) > 1 or not part <= positive_scope))
+                       for part in exclusions):
+                    continue
+            score = 2 * len(label_hits) + len(detail_hits)
+            if scopes and not exact:
+                score, distinct = max((2 * len(scope & label_hits) + len(scope & detail_hits),
+                                       len(scope & hits)) for scope in scopes)
+                if distinct < 2:
+                    continue
+            if exact or score:
+                matches.append((exact, score, row["id"], distinct, row))
         results = []
-        for _, key, row in sorted(matches, reverse=True)[:6]:
-            sources = [dict(edge) for edge in self.db.execute(
-                "SELECT reel AS id,url FROM evidence WHERE node_id=? ORDER BY seen_at DESC,reel", (key,),
-            )]
-            neighbors = [dict(edge) for edge in self.db.execute(
-                "SELECT n.id,n.kind,n.label,count(*) AS shared_sources FROM evidence a "
-                "JOIN evidence b ON a.reel=b.reel AND a.node_id<>b.node_id JOIN node n ON n.id=b.node_id "
-                "WHERE a.node_id=? GROUP BY n.id ORDER BY shared_sources DESC,n.id LIMIT 4", (key,),
-            )]
-            detail = row["detail"]
-            results.append({**dict(row), "detail": detail[:320] + ("…" if len(detail) > 320 else ""),
-                            "link": json.loads(row["link"]) if row["link"] else None,
-                            "sources": sources, "neighbors": neighbors})
-        return {"query": query, "matches": results, "total_matches": len(matches)}
+        limit = 4 if compact else 6
+        eligible = 0
+        fallback = fallback and compact and related_sources is not None
+        weak_score = None
+        weak = None
+        for exact, score, key, distinct, row in sorted(matches, reverse=True):
+            if related_sources is None and len(results) >= limit:
+                break
+            strong = exact or distinct >= 3
+            consider_weak = fallback and not eligible and not exact and distinct == 2 and (
+                weak_score is None or weak_score == score
+            )
+            sources = None
+            if related_sources is not None:
+                shared = False
+                if related_sources and (row["kind"] == "technique" or not strong):
+                    sources = self._find_sources(key, -1)
+                    shared = any(s["id"] in related_sources for s in sources)
+                suppressed = shared and row["kind"] == "technique"
+                if consider_weak:
+                    weak = (row, sources) if weak_score is None and not suppressed else None
+                    weak_score = score
+                if suppressed or not (strong or shared):
+                    continue
+            eligible += 1
+            if len(results) < limit:
+                results.append(self._find_result(row, compact, sources))
+        if not eligible and weak is not None:
+            row, sources = weak
+            results.append(self._find_result(row, compact, sources))
+            eligible = 1
+        return {"query": query, "matches": results,
+                "total_matches": len(matches) if related_sources is None else eligible}
+
+    def _find_sources(self, key: str, limit: int) -> list[dict]:
+        return [dict(edge) for edge in self.db.execute(
+            "SELECT reel AS id,url FROM evidence WHERE node_id=? ORDER BY seen_at DESC,reel LIMIT ?", (key, limit),
+        )]
+
+    def _find_result(self, row: sqlite3.Row, compact: bool, sources: list[dict] | None) -> dict:
+        key = row["id"]
+        if sources is None:
+            sources = self._find_sources(key, 2 if compact else -1)
+        neighbors = [] if compact else [dict(edge) for edge in self.db.execute(
+            "SELECT n.id,n.kind,n.label,count(*) AS shared_sources FROM evidence a "
+            "JOIN evidence b ON a.reel=b.reel AND a.node_id<>b.node_id JOIN node n ON n.id=b.node_id "
+            "WHERE a.node_id=? GROUP BY n.id ORDER BY shared_sources DESC,n.id LIMIT 4", (key,),
+        )]
+        detail = row["detail"]
+        return {"id": key, "kind": row["kind"], "label": row["label"],
+                "detail": detail[:320] + ("…" if len(detail) > 320 else ""),
+                "link": json.loads(row["link"]) if row["link"] else None,
+                "sources": sources[:2] if compact else sources, "neighbors": neighbors}
 
 
 def curate(reports: list[dict]) -> list[dict]:

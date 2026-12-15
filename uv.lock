@@ -911,13 +911,13 @@ source = { editable = "." }
 dependencies = [
     { name = "certifi" },
     { name = "urllib3" },
+    { name = "websockets" },
     { name = "youtube-transcript-api" },
 ]
 
 [package.optional-dependencies]
 instagram = [
     { name = "faster-whisper" },
-    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -925,7 +925,7 @@ requires-dist = [
     { name = "certifi", specifier = ">=2026.10.18" },
     { name = "faster-whisper", marker = "extra == 'instagram'", specifier = "==1.2.1" },
     { name = "urllib3", specifier = ">=2.8" },
-    { name = "websockets", marker = "extra == 'instagram'", specifier = "==16.0" },
+    { name = "websockets", specifier = "==16.0" },
     { name = "youtube-transcript-api", specifier = ">=1.2.4,<2" },
 ]
 provides-extras = ["instagram"]

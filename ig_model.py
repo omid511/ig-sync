@@ -122,8 +122,8 @@ class ModelRun:
                 self._stop("provider quota or rate limit reached")
             if result.returncode == 3:
                 self._stop("model per-launch cost cap reached")
-            if result.returncode and self.backend == "openai":
-                self._stop(result.stderr or "standalone model launch failed")
+            if result.returncode and self.backend in {"openai", "agy", "auto"}:
+                self._stop(result.stderr or f"{self.backend} model launch failed")
             if result.returncode or not row["metered"]:
                 self._stop("model launch failed or usage not reported; inspect before starting a new run")
             return result.stdout

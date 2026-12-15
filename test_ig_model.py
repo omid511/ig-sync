@@ -111,5 +111,13 @@ class LookupResumeTest(TestCase):
             })
             self.assertEqual(_github_link(project | {'name': 'Project (team/project)'})['url'],
                              'https://github.com/team/project')
+            # URL inside useful_for resolves directly without LLM search and preserves source_quote.
+            source.read.return_value = json.dumps(repo)
+            from_url = _github_link({
+                'name': 'Project',
+                'useful_for': 'Generate interactive architecture diagrams (github.com/team/project)',
+            })
+            self.assertEqual(from_url['url'], 'https://github.com/team/project')
+            self.assertEqual(from_url['source_quote'], repo['description'])
             source.read.return_value = json.dumps(repo | {'fork': True})
             self.assertIsNone(_github_link(project))

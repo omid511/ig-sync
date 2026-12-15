@@ -142,3 +142,18 @@ class ProjectGateTest(TestCase):
         self.assertEqual(self.cli('review', 'reel')['findings'][0]['status'], 'capacity_limited')
         self.assertEqual(self.cli('graph', 'stats')['projects'], 3)
         self.assertNotIn('Project 0', [row['label'] for row in self.cli('graph', 'find', 'Project')['matches']])
+
+    def test_verified_source_quote_skips_redundant_inspection_search(self):
+        path = self.state / 'posts' / 'reel' / 'report.json'
+        report = read_json(path)
+        report['links'][0]['source_quote'] = self.quote
+        write_report(path, report)
+        verdict = {'index': 0, 'status': 'keep', 'reason': 'Useful for local demo clips.',
+                   'capability': 'Preview video scenes locally.', 'priority': 4}
+        with patch('ig_project._omp', return_value=json.dumps({'items': [verdict]})) as model:
+            result = self.cli('curate-projects', 'reel')
+            self.assertEqual(result['decisions'][0]['status'], 'keep')
+            model.assert_called_once()
+            self.assertFalse(model.call_args.kwargs.get('search', False))
+            self.assertEqual(model.call_args.kwargs['stage'], 'project_gate')
+            self.assertIn(self.quote, model.call_args.args[3])

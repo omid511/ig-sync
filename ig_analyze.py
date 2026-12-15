@@ -155,7 +155,7 @@ def _download_metadata(metadata) -> dict:
             or not isinstance(metadata["id"], str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", metadata["id"])
             or metadata["kind"] != "video"
-            or not isinstance(metadata["collection"], str)
+            or (metadata["collection"] is not None and not isinstance(metadata["collection"], str))
             or (metadata["caption"] is not None and not isinstance(metadata["caption"], str))):
         raise RuntimeError("invalid Instagram download metadata")
     _video_url(metadata["url"])
@@ -168,7 +168,7 @@ def _require_video(path: Path) -> None:
         raise RuntimeError("downloaded video must be a nonempty regular file")
 
 
-def download_media(directory: Path, post: dict, collection: str) -> Path:
+def download_media(directory: Path, post: dict, collection: str | None) -> Path:
     """Download and atomically publish raw video and its source metadata."""
     if not stat.S_ISDIR(directory.lstat().st_mode):
         raise RuntimeError("post directory must not be symlinked")
@@ -218,8 +218,8 @@ def _frame(source: Path, output: Path, formats: str, timestamp: float = 0) -> No
     _run([
         "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
         "-format_whitelist", formats, "-ss", str(timestamp), "-i", str(source),
-        "-map", "0:v:0", "-vf", "scale=w='min(iw,1600)':h='min(ih,1600)':force_original_aspect_ratio=decrease",
-        "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "2", "-update", "1", str(output),
+        "-map", "0:v:0", "-vf", "scale=w='min(iw,1080)':h='min(ih,1080)':force_original_aspect_ratio=decrease",
+        "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "4", "-update", "1", str(output),
     ], output.parent, 35)
     if not output.is_file() or not output.stat().st_size:
         raise RuntimeError("ffmpeg did not extract an image")

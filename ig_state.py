@@ -1,4 +1,4 @@
-"""Private JSON state for the Instagram pipeline."""
+"""Private JSON state for the saved-video pipeline."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ig_chrome import _INSTAGRAM, _POST_PATH, _saved_url
+from ig_chrome import _INSTAGRAM, _POST_PATH, _saved_url, playlist_url
 
 
 def write_report(path: Path, report: dict | list) -> None:
@@ -38,6 +38,10 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
     return obj
 
 
+def canonical_collection(value: str) -> str | None:
+    return _saved_url(value) or playlist_url(value)
+
+
 def _read_inventory(path: Path) -> dict:
     def open_inventory(filename: str, flags: int) -> int:
         return os.open(filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -58,18 +62,25 @@ def _read_inventory(path: Path) -> dict:
     if not isinstance(active, str) or not isinstance(collections, dict) or active not in collections:
         raise RuntimeError(error)
     for collection, posts in collections.items():
-        if _saved_url(collection) != collection or not isinstance(posts, list):
+        if canonical_collection(collection) != collection or not isinstance(posts, list):
             raise RuntimeError(error)
         seen = set()
+        youtube = playlist_url(collection) == collection
         for post in posts:
             if not isinstance(post, dict):
                 raise RuntimeError(error)
             value, url, kind = post.get("id"), post.get("url"), post.get("kind")
-            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) or value in seen:
+            if not isinstance(value, str) or value in seen:
                 raise RuntimeError(error)
-            match = (_POST_PATH.fullmatch(url[len(_INSTAGRAM):])
-                     if isinstance(url, str) and url.startswith(_INSTAGRAM) else None)
-            if not match or match[2] != value or kind not in ("video", "image", "carousel"):
+            if youtube:
+                valid = (re.fullmatch(r"yt:[A-Za-z0-9_-]{11}", value) and kind == "youtube"
+                         and url == f"https://www.youtube.com/watch?v={value[3:]}")
+            else:
+                match = (_POST_PATH.fullmatch(url[len(_INSTAGRAM):])
+                         if isinstance(url, str) and url.startswith(_INSTAGRAM) else None)
+                valid = (re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) and match and match[2] == value
+                         and kind in ("video", "image", "carousel"))
+            if not valid:
                 raise RuntimeError(error)
             seen.add(value)
     return inventory
@@ -99,9 +110,9 @@ def saved_scan(state: Path, collection: str | None) -> tuple[str, list[dict]]:
     try:
         inventory = _read_inventory(state / "inventory.json")
     except FileNotFoundError as exc:
-        raise RuntimeError("no saved inventory; run `ig-sync scan` first") from exc
+        raise RuntimeError("no saved inventory; run `saved-sync scan` first") from exc
     if collection is None:
         collection = inventory["active"]
     if collection not in inventory["collections"]:
-        raise RuntimeError("collection is not in the inventory; run `ig-sync scan --collection <URL>` first")
+        raise RuntimeError("collection is not in the inventory; run `saved-sync scan --collection URL` first")
     return collection, inventory["collections"][collection]

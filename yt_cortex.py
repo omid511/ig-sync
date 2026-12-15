@@ -9,8 +9,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
-from youtube_transcript_api import YouTubeTranscriptApi
-
 
 _VIDEO_ID_LENGTH = 11
 _VIDEO_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
@@ -187,6 +185,8 @@ def _fetch_error_message(exc: Exception, languages: Sequence[str]) -> str:
 def fetch_transcript(video_id: str, languages: Sequence[str]):
     """Fetch a transcript using the current youtube-transcript-api interface."""
     try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+
         return YouTubeTranscriptApi().fetch(video_id, languages=list(languages))
     except Exception as exc:
         raise CaptionFetchError(_fetch_error_message(exc, languages)) from exc

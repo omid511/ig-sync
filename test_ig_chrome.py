@@ -116,3 +116,59 @@ class SavedPacingTest(TestCase):
         _, elapsed, _, scrolls = self.scan(90, blank=True)
         self.assertEqual(elapsed, 15)
         self.assertEqual(scrolls, [])
+
+    def test_fast_idle_stops_early_when_at_bottom_without_spinner(self):
+        now = 0.0
+        scrolls = []
+
+        def sleep(interval):
+            nonlocal now
+            now += interval
+
+        def evaluate(method, params, session, *, until):
+            if "window.scrollTo" in params["expression"]:
+                scrolls.append(now)
+                return {}
+            grid = {
+                "origin": "https://www.instagram.com",
+                "path": "/a.b_c/saved/favorites/12345",
+                "rows": [{"path": "/reel/one/", "kind": "video", "caption": None}],
+                "atBottom": True,
+                "scrollHeight": 1200,
+                "loading": False,
+            }
+            return {"result": {"value": grid}}
+
+        with patch.object(ig_chrome, "monotonic", lambda: now), patch.object(ig_chrome, "sleep", sleep):
+            rows, end = ig_chrome._collect(evaluate, "session", SAVED, None, videos_only=False, scan_seconds=30)
+        self.assertEqual(([row["id"] for row in rows], end), (["one"], "idle"))
+        self.assertLessEqual(now, 5.0)
+        self.assertGreaterEqual(len(scrolls), 2)
+
+    def test_stop_ids_ends_scan_once_known_streak_is_reached(self):
+        now = 0.0
+        known = {f"old{i}" for i in range(6)}
+
+        def evaluate(method, params, session, *, until):
+            if "window.scrollTo" in params["expression"]:
+                return {}
+            grid = {
+                "origin": "https://www.instagram.com",
+                "path": "/a.b_c/saved/favorites/12345",
+                "rows": [
+                    {"path": "/reel/fresh1/", "kind": "video", "caption": None},
+                    *[{"path": f"/reel/old{i}/", "kind": "video", "caption": None} for i in range(6)],
+                    {"path": "/reel/ignored/", "kind": "video", "caption": None},
+                ],
+                "atBottom": False,
+                "scrollHeight": 4000,
+                "loading": False,
+            }
+            return {"result": {"value": grid}}
+
+        with patch.object(ig_chrome, "monotonic", lambda: now), patch.object(ig_chrome, "sleep", lambda _: None):
+            rows, end = ig_chrome._collect(evaluate, "session", SAVED, None, videos_only=False, scan_seconds=30,
+                                           stop_ids=known)
+        self.assertEqual(end, "known")
+        self.assertEqual([row["id"] for row in rows], ["fresh1", *(f"old{i}" for i in range(6))])
+        self.assertNotIn("ignored", [row["id"] for row in rows])

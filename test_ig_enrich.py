@@ -1,10 +1,12 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ig_enrich import extract
+from ig_enrich import extract, extract_batch
+from ig_graph import _SCHEMA, _compact_terms
 from ig_sync import KnowledgeGraph, run_batch
 
 
@@ -39,6 +41,138 @@ class ExtractionOutputTest(unittest.TestCase):
                                                  'error': 'OMP returned an invalid enrichment JSON object'}])
             self.assertFalse((post / 'report.json').exists())
             self.assertTrue((post / 'evidence.json').is_file())
+
+    def test_extract_batch_combines_short_reels_and_remaps_local_frame_indices(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            entries = []
+            for pid, cap in (('reelA', 'Use ToolA for animations.'), ('reelB', 'Use ToolB for audio.')):
+                d = root / pid
+                d.mkdir()
+                (d / 'frame-0.jpg').write_bytes(b'\xff\xd8\xff\xd9')
+                (d / 'frame-1.jpg').write_bytes(b'\xff\xd8\xff\xd9')
+                ev = {
+                    'kind': 'video', 'speech_language': 'en', 'caption': cap, 'transcript': None,
+                    'frames': [{'file': 'frame-0.jpg', 'seconds': 1.0}, {'file': 'frame-1.jpg', 'seconds': 5.0}],
+                }
+                entries.append((pid, ev, d))
+            response = json.dumps({
+                'reels': {
+                    'reelA': {
+                        'items': [{'name': 'ToolA', 'useful_for': 'Animations', 'evidence': {'id': 'C1'}}],
+                        'insights': [{'title': 'Animate', 'instruction': 'Check F2', 'evidence': {'id': 'F2', 'observation': 'ToolA timeline'}}],
+                        'knowledge': [], 'gaps': [], 'roundup': None,
+                    },
+                    'reelB': {
+                        'items': [{'name': 'ToolB', 'useful_for': 'Audio', 'evidence': {'id': 'F3', 'observation': 'ToolB logo'}}],
+                        'insights': [], 'knowledge': [], 'gaps': [], 'roundup': None,
+                    },
+                }
+            })
+            with patch('ig_enrich._omp', return_value=response) as model:
+                result = extract_batch(entries)
+            model.assert_called_once()
+            self.assertEqual(len(model.call_args.kwargs['frames']), 4)
+            self.assertEqual(set(result), {'reelA', 'reelB'})
+            # F2 maps to reelA local frame index 1; F3 maps to reelB local frame index 0.
+            self.assertEqual(result['reelA']['insights'][0]['evidence']['frame'], 1)
+            self.assertEqual(result['reelB']['items'][0]['evidence']['frame'], 0)
+
+
+class CompactGraphIndexTest(unittest.TestCase):
+    def test_legacy_read_and_backfill_preserve_compact_lookup_without_normalizing_nodes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            path = state / "reviewed.sqlite3"
+            db = sqlite3.connect(path)
+            try:
+                with db:
+                    db.executescript(_SCHEMA)
+                    db.executemany("INSERT INTO node VALUES (?, ?, ?, ?, NULL, 0, 0)", [
+                        ("storage", "project", "Ｓ３ Storage", "S3-compatible storage, excluding egress fees."),
+                        ("metrics", "technique", "Storage metrics", "Track S3 compatible storage metrics."),
+                    ])
+                    db.executemany("INSERT INTO evidence VALUES (?, 'review', 'https://example.test/', 1)",
+                                   [("metrics",), ("storage",)])
+            finally:
+                db.close()
+            original = path.read_bytes()
+            cases = [
+                ("S3 Storage", None, ["storage"]),
+                ("S3 compatibility storage", None, ["storage", "metrics"]),
+                ("storage egress", None, ["storage"]),
+                ("storage egress, excluding fees", None, []),
+                ("S3 compatibility storage", {"review"}, ["storage"]),
+            ]
+            with KnowledgeGraph(state, read_only=True) as graph:
+                baseline = [graph.find(query, compact=True, related_sources=related)
+                            for query, related, _ in cases]
+                full = graph.find("storage")
+            self.assertEqual(path.read_bytes(), original)
+            for result, (_, _, keys) in zip(baseline, cases, strict=True):
+                self.assertEqual([row["id"] for row in result["matches"]], keys)
+
+            KnowledgeGraph(state)._backfill_compact_terms()
+            with KnowledgeGraph(state, read_only=True) as graph:
+                for expected, (query, related, _) in zip(baseline, cases, strict=True):
+                    with patch("ig_graph._compact_terms", wraps=_compact_terms) as normalize:
+                        self.assertEqual(graph.find(query, compact=True, related_sources=related), expected)
+                    self.assertLessEqual(normalize.call_count, 2)
+                self.assertEqual(graph.find("storage"), full)
+
+    def test_compact_index_tracks_updates_and_removal_across_connections(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+
+            def write(label, detail, now):
+                with KnowledgeGraph(state) as graph, graph.db:
+                    graph._add("tool", "project", label, detail, None, 0, "review",
+                               "https://example.test/", now, inspected=True)
+
+            def find(query):
+                with KnowledgeGraph(state, read_only=True) as graph:
+                    return graph.find(query, compact=True)["matches"]
+
+            write("Old storage", "Cloud upload", 1)
+            self.assertEqual(find("Cloud upload")[0]["label"], "Old storage")
+            write("New storage", "Local archive", 2)
+            self.assertEqual(find("Cloud upload"), [])
+            self.assertEqual(find("Local archive")[0]["label"], "New storage")
+            with KnowledgeGraph(state) as graph:
+                graph.prune(0, apply=True)
+            self.assertEqual(find("Local archive"), [])
+            write("Fresh storage", "Remote backup", 3)
+            self.assertEqual(find("Local archive"), [])
+            self.assertEqual(find("Remote backup")[0]["label"], "Fresh storage")
+            write("Local backup", "Command-line interface for archives", 4)
+            self.assertEqual(find("command line archives")[0]["label"], "Local backup")
+            self.assertEqual(find("command line archives, exclude command-line interface"), [])
+
+    def test_opt_in_weak_lead_abstains_on_ties_and_source_suppression(self):
+        with tempfile.TemporaryDirectory() as temporary, KnowledgeGraph(Path(temporary)) as graph:
+            def add(key, kind, label, detail, reel):
+                with graph.db:
+                    graph._add(key, kind, label, detail, None, 0, reel, "https://example.test/", 1)
+
+            add("first", "technique", "Cloud upload utility", "Document it", "related")
+            add("second", "project", "Archive guide", "Cloud upload", "unrelated")
+            query = "cloud upload options"
+
+            def find(*, related=frozenset(), fallback=True, text=query):
+                result = graph.find(text, compact=True, related_sources=related, fallback=fallback)
+                keys = [row["id"] for row in result["matches"]]
+                self.assertEqual(result["total_matches"], len(keys))
+                return keys
+
+            self.assertEqual(find(fallback=False), [])
+            self.assertEqual(find(), ["first"])
+            self.assertEqual(find(related={"related"}), [])
+            self.assertEqual(find(text=query + ", excluding utility"), ["second"])
+            self.assertEqual(find(text=query + ", excluding cloud upload utility"), ["second"])
+            add("tie", "project", "Cloud upload helper", "Document it", "unrelated")
+            self.assertEqual(find(), [])
+            add("strong", "project", "Cloud upload options guide", "Document it", "unrelated")
+            self.assertEqual(find(), ["strong"])
 
 
 if __name__ == '__main__':

@@ -1,23 +1,23 @@
 [project]
 name = "yt-cortex"
 version = "0.1.0"
-description = "Turn Instagram Saved Reels into a local knowledge graph and reviewable agent skills."
+description = "Turn saved Instagram and YouTube videos into a local knowledge graph and reviewable agent skills."
 readme = "README.md"
 requires-python = ">=3.11"
 # Keep HTTPS transitive dependencies above the patched advisory floors.
-dependencies = ["youtube-transcript-api>=1.2.4,<2", "certifi>=2026.10.18", "urllib3>=2.8"]
+dependencies = ["youtube-transcript-api>=1.2.4,<2", "websockets==16.0", "certifi>=2026.10.18", "urllib3>=2.8"]
 
 [project.urls]
 Repository = "https://github.com/omid511/ig-sync"
 Issues = "https://github.com/omid511/ig-sync/issues"
 
 [project.optional-dependencies]
-instagram = ["faster-whisper==1.2.1", "websockets==16.0"]
+instagram = ["faster-whisper==1.2.1"]
 
 [project.scripts]
 yt-cortex = "yt_cortex:main"
 ig-reels = "ig_reels:main"
-ig-sync = "ig_sync:main"
+saved-sync = "ig_sync:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -26,6 +26,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 include = [
     "yt_cortex.py",
+    "yt_capture.py",
+    "yt_extract.py",
+    "yt_frames.py",
+    "yt_windows.py",
+    "ig_agy.py",
     "ig_analyze.py",
     "ig_chrome.py",
     "ig_draft.py",

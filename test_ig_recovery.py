@@ -44,7 +44,50 @@ class RecoveryTest(TestCase):
             links = resolve_links([{'name': 'Project', 'useful_for': 'Preview video scenes'},
                                    {'name': 'Second', 'useful_for': 'Other use'}], Path.cwd())
         self.assertEqual([(x['status'], x.get('url')) for x in links], [('verified', url), ('retryable', None)])
+        self.assertEqual(links[0]['source_quote'], quote)
         model.assert_called_once()
+
+    def test_cross_report_link_cache_reuses_recent_verified_link_without_search(self):
+        from time import time
+
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            prior = state / 'posts' / 'prior'
+            prior.mkdir(parents=True)
+            write_report(prior / 'report.json', {
+                'id': 'prior', 'url': 'https://www.instagram.com/p/prior/',
+                'analysis': {'items': [{'name': 'OrbUI', 'useful_for': 'React animated voice orbs for AI assistants',
+                    'evidence': {'source': 'caption', 'quote': 'OrbUI voice orbs', 'frame': None}}],
+                    'insights': [], 'knowledge': [], 'gaps': []},
+                'links': [{'status': 'verified', 'name': 'OrbUI', 'url': 'https://orbui.dev/',
+                           'source_url': 'https://orbui.dev/', 'reason': 'Official OrbUI site',
+                           'source_quote': 'Motion-focused React component library for AI voice orbs.',
+                           'via': 'search', 'checked_at': int(time())}],
+            })
+            fresh = state / 'posts' / 'fresh'
+            fresh.mkdir(parents=True)
+            write_report(fresh / 'evidence.json', {
+                'id': 'fresh', 'url': 'https://www.instagram.com/p/fresh/', 'kind': 'video',
+                'collection': None, 'speech_language': 'en', 'transcript': 'OrbUI', 'frames': [], 'media': {},
+            })
+            write_report(fresh / 'analysis.json', {
+                'model': 'test', 'effort': 'low', 'extraction_revision': 7,
+                'analysis': {'items': [{'name': 'OrbUI', 'useful_for': 'Animated voice orbs for AI chat assistants',
+                    'evidence': {'source': 'transcript', 'quote': 'OrbUI', 'frame': None}}],
+                    'insights': [], 'knowledge': [], 'gaps': []},
+            })
+            args = Namespace(command='process', ids=('fresh',), limit=1, after=None, plan=False,
+                             refresh_project=None, links_only=True)
+            with KnowledgeGraph(state) as graph, patch('ig_sync.resolve_links') as lookup, patch(
+                'ig_sync._github_link', return_value=None
+            ):
+                result = run_batch(state, graph, args, None, [{'id': 'fresh'}], {})
+            lookup.assert_not_called()
+            self.assertEqual(len(result['processed']), 1)
+            saved = read_json(fresh / 'report.json')
+            self.assertEqual(saved['links'][0]['via'], 'cache')
+            self.assertEqual(saved['links'][0]['url'], 'https://orbui.dev/')
+            self.assertEqual(saved['links'][0]['source_quote'], 'Motion-focused React component library for AI voice orbs.')
 
     def test_lookup_repair_uses_completed_report_after_raw_cleanup(self):
         with TemporaryDirectory() as tmp:

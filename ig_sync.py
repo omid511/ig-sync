@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["faster-whisper==1.2.1", "websockets==16.0"]
+# dependencies = ["faster-whisper==1.2.1", "websockets==16.0", "youtube-transcript-api>=1.2.4,<2"]
 # ///
-"""Turn Instagram saves in signed-in Chrome into evidence, findings and skill drafts."""
+"""Turn Instagram and YouTube saves into evidence, findings, and skill drafts."""
 
 from __future__ import annotations
 
@@ -22,17 +22,21 @@ from threading import Lock
 from time import time
 from urllib.parse import urlsplit
 
-from ig_analyze import MediaDownloadError, PublicMediaUnavailable, capture_video, download_media
-from ig_chrome import _saved_url, collect_saved
+from ig_analyze import MediaDownloadError, PublicMediaUnavailable, _video_url, capture_video, download_media
+from ig_chrome import collect_playlist, collect_saved, playlist_url
 from ig_draft import _DRAFTS, draft_skill
-from ig_enrich import EnrichmentOutputError, _github_link, _project_name, extract, resolve_links
-from ig_graph import KnowledgeGraph, _project, curate, rank_project_admissions, review_findings, select_finding, skill_catalog
+from ig_enrich import (EnrichmentOutputError, _github_link, _project_name, _safe_url, _text,
+                       extract, extract_batch, inspect_video, resolve_links)
+from ig_graph import KnowledgeGraph, _LINK_AGE, _exclusion_terms, _project, _terms, curate, rank_project_admissions, review_findings, select_finding, skill_catalog
 from ig_model import ModelRun, ModelStop
-from ig_project import decide_projects, inspect_projects
+from ig_project import _official, decide_projects, inspect_projects
 from ig_skin import skin_approve, skin_remove, skin_show, skin_status
-from ig_state import read_json, remember_scan, saved_scan, write_report
+from ig_state import canonical_collection, read_json, remember_scan, saved_scan, write_report
+from yt_capture import CaptionUnavailable, capture_captions
+from yt_extract import extract_youtube
 
 _EXTRACTION_REVISION = 7
+_YOUTUBE_EXTRACTION_REVISION = 8
 _PROJECT_GATE_REVISION = 2
 
 
@@ -53,9 +57,37 @@ def locked_state(path: Path, *, read_only: bool):
 
 
 def post_id(value: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
-        raise ValueError("invalid Instagram post ID")
+    if not re.fullmatch(r"(?:[A-Za-z0-9_-]{1,64}|yt:[A-Za-z0-9_-]{11})", value):
+        raise ValueError("invalid post ID; YouTube IDs use yt:VIDEO_ID")
     return value
+
+
+def source_id(value: str) -> str:
+    if value.startswith(("https://", "http://")):
+        from yt_cortex import CliError, parse_video_source
+
+        try:
+            return "yt:" + parse_video_source(value)[0]
+        except CliError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+    return post_id(value)
+
+
+def _inspection_source(value: str) -> dict:
+    from yt_cortex import CliError, parse_video_source
+
+    try:
+        ident, url = parse_video_source(value.removeprefix("yt:"))
+        return {"id": "yt:" + ident, "url": url, "kind": "youtube"}
+    except CliError:
+        pass
+    try:
+        parsed = _video_url(value)
+        path = parsed.path.rstrip("/")
+        ident = post_id(path.rsplit("/", 1)[-1])
+        return {"id": ident, "url": f"https://www.instagram.com{path}/", "kind": "video"}
+    except (RuntimeError, ValueError):
+        raise argparse.ArgumentTypeError("expected an Instagram video URL or a YouTube video URL/ID") from None
 
 
 def post_path(state: Path, value: str) -> Path:
@@ -67,7 +99,8 @@ def post_path(state: Path, value: str) -> Path:
 
 
 def prepare_post(directory: Path, post: dict, collection: str | None,
-                 args: argparse.Namespace, needs_download: bool, run: ModelRun | None = None, *, fetch=download_media) -> dict | None:
+                 args: argparse.Namespace, needs_download: bool, run: ModelRun | None = None, *,
+                 fetch=download_media, captions=capture_captions) -> dict | None:
     value = post["id"]
     if needs_download:
         print(f"Downloading {value}", file=sys.stderr, flush=True)
@@ -78,6 +111,13 @@ def prepare_post(directory: Path, post: dict, collection: str | None,
     if args.refresh_project or getattr(args, "retry_unresolved", False):
         return read_json(directory / "report.json")
     evidence_path = directory / "evidence.json"
+    youtube = value.startswith("yt:")
+    if youtube and not evidence_path.is_file():
+        print(f"Fetching captions for {value}", file=sys.stderr, flush=True)
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        write_report(evidence_path, captions(post, collection))
+    if args.command == "capture":
+        return None
     if not evidence_path.is_file():
         print(f"Capturing {value}", file=sys.stderr, flush=True)
         with TemporaryDirectory(dir=directory) as temporary:
@@ -88,19 +128,27 @@ def prepare_post(directory: Path, post: dict, collection: str | None,
                 os.replace(scratch / name, directory / name)
             write_report(evidence_path, evidence)
     evidence = read_json(evidence_path)
+    if args.command == "inspect":
+        return inspect_video(evidence, directory, args.model, args.effort or ("off" if youtube else "low"),
+                             focus=args.focus, run=run)
     analysis_path = directory / "analysis.json"
     checkpoint = read_json(analysis_path) if analysis_path.is_file() else {}
-    if not getattr(args, "links_only", False) and checkpoint.get("extraction_revision") != _EXTRACTION_REVISION:
+    revision = _YOUTUBE_EXTRACTION_REVISION if youtube else _EXTRACTION_REVISION
+    if not getattr(args, "links_only", False) and checkpoint.get("extraction_revision") != revision:
         print(f"Extracting {value}", file=sys.stderr, flush=True)
-        checkpoint = {"model": args.model, "effort": args.effort,
-                      "extraction_revision": _EXTRACTION_REVISION,
-                      "analysis": extract(evidence, directory, args.model, args.effort, run=run)}
+        effort = args.effort or ("off" if youtube else "low")
+        analysis = (extract_youtube(evidence, directory, args.model, effort, run=run, revision=revision,
+                                    visual=args.visual, cdp_port=args.cdp_port) if youtube else
+                    extract(evidence, directory, args.model, effort, run=run))
+        checkpoint = {"model": args.model, "effort": effort,
+                      "extraction_revision": revision, "analysis": analysis}
         write_report(analysis_path, checkpoint)
     if "analysis" not in checkpoint:
         raise ValueError(f"{value} has no usable extraction checkpoint")
     return {
         **{key: evidence[key] for key in ("id", "url", "kind", "collection",
                                           "speech_language", "transcript", "media")},
+        **({"title": evidence.get("caption")} if youtube else {}),
         **checkpoint, "evidence": "evidence.json",
     }
 
@@ -124,11 +172,85 @@ def _link_slots(directory: Path, report: dict, refresh: str | None, retry_unreso
     return links + [None] * (len(items) - len(links))
 
 
-def _enrich_posts(graph: KnowledgeGraph, ready: list, refresh: str | None, run: ModelRun | None,
+def _report_link_cache(state: Path, exclude_ids: set[str]) -> dict[str, list[tuple[dict, str]]]:
+    """Index fresh verified links across completed reports by normalized project name."""
+    cutoff = int(time()) - _LINK_AGE
+    index: dict[str, list[tuple[dict, str]]] = {}
+    posts_root = state / "posts"
+    if not posts_root.is_dir() or posts_root.is_symlink():
+        return index
+    for path in posts_root.glob("*/report.json"):
+        if path.is_symlink() or path.parent.is_symlink() or path.parent.name in exclude_ids:
+            continue
+        try:
+            other = read_json(path)
+        except (OSError, ValueError):
+            continue
+        items = other.get("analysis", {}).get("items")
+        links = other.get("links")
+        if not isinstance(items, list) or not isinstance(links, list) or len(items) != len(links):
+            continue
+        for item, link in zip(items, links):
+            if (not isinstance(link, dict) or link.get("status") != "verified"
+                    or not _safe_url(link.get("url")) or not _safe_url(link.get("source_url"))):
+                continue
+            checked_at = link.get("checked_at")
+            if type(checked_at) is not int or checked_at < cutoff:
+                continue
+            use = item.get("useful_for", "") if isinstance(item, dict) else ""
+            names = {_project_name(n) for n in (link.get("name"), item.get("name") if isinstance(item, dict) else None)
+                     if isinstance(n, str) and n.strip()}
+            for key in names:
+                if key:
+                    index.setdefault(key, []).append((link, use))
+    return index
+
+
+_CACHE_BOILERPLATE = frozenset({
+    "open", "source", "free", "tool", "tools", "website", "websites", "site", "sites",
+    "app", "apps", "github", "repo", "repository", "reel", "recommended", "described",
+    "individual", "shown", "official", "project", "projects", "platform", "library",
+    "confirm", "confirms", "offering", "offers", "provides", "providing", "built", "build",
+    "building", "making", "make", "used", "use", "using", "lets", "let", "helps", "help",
+})
+
+
+def _cache_purpose_matches(query_use: str, cached_text: str) -> bool:
+    a = _exclusion_terms(_terms(query_use)) - _CACHE_BOILERPLATE
+    b = _exclusion_terms(_terms(cached_text)) - _CACHE_BOILERPLATE
+    shared = a & b
+    return len(shared) >= 2 and (len(shared) >= 3 or 4 * len(shared) >= min(len(a), len(b)))
+
+
+def _cached_report_link(cache: dict[str, list[tuple[dict, str]]], item: dict) -> tuple[dict | None, bool]:
+    key = _project_name(item["name"])
+    entries = cache.get(key)
+    if not entries:
+        return None, False
+    unique_urls = {_project(link["url"]) for link, _ in entries}
+    if len(unique_urls) == 1:
+        for link, use in entries:
+            reference = f"{use} {link.get('reason', '')} {link.get('source_quote', '')}"
+            if _cache_purpose_matches(item["useful_for"], reference):
+                reused = {
+                    "status": "verified", "name": link["name"], "url": link["url"],
+                    "source_url": link["source_url"], "reason": link["reason"],
+                    "via": "cache", "checked_at": link["checked_at"],
+                }
+                if isinstance(link.get("source_quote"), str) and link["source_quote"].strip():
+                    reused["source_quote"] = link["source_quote"]
+                return reused, True
+        return entries[0][0], False
+    return None, False
+
+
+def _enrich_posts(state: Path, graph: KnowledgeGraph, ready: list, refresh: str | None, run: ModelRun | None,
                   output: dict, *, retry_unresolved: bool = False) -> None:
     if not ready:
         return
     queries, pending = {}, {}
+    report_cache = None
+    exclude_ids = {report["id"] for _, report in ready}
     for directory, report in ready:
         ident = report["id"]
         try:
@@ -144,6 +266,15 @@ def _enrich_posts(graph: KnowledgeGraph, ready: list, refresh: str | None, run: 
             if reusable:
                 links[index] = match
                 continue
+            if not refresh:
+                if report_cache is None:
+                    report_cache = _report_link_cache(state, exclude_ids)
+                cached_match, cached_reusable = _cached_report_link(report_cache, item)
+                if cached_reusable:
+                    links[index] = cached_match
+                    continue
+                if match is None and cached_match is not None:
+                    match = cached_match
             if direct := _github_link(item):
                 links[index] = {**direct, "checked_at": int(time())}
                 continue
@@ -226,8 +357,19 @@ def _finish_post(graph: KnowledgeGraph, directory: Path, report: dict, links: li
 
 def scan_posts(state: Path, args: argparse.Namespace) -> tuple[str, list[dict], dict]:
     kwargs = {"cdp_port": args.cdp_port} if getattr(args, "cdp_port", None) is not None else {}
-    collection, fresh, end = collect_saved(args.collection, args.scan, videos_only=True,
-                                            scan_seconds=args.scan_seconds, **kwargs)
+    if getattr(args, "new_only", False):
+        try:
+            _, existing = saved_scan(state, args.collection)
+        except RuntimeError:
+            existing = []
+        if existing:
+            kwargs["stop_ids"] = {post["id"] for post in existing}
+    source = getattr(args, "source", None)
+    if source == "youtube" or (args.collection and playlist_url(args.collection)):
+        collection, fresh, end = collect_playlist(args.collection, args.scan, scan_seconds=args.scan_seconds, **kwargs)
+    else:
+        collection, fresh, end = collect_saved(args.collection, args.scan, videos_only=True,
+                                                scan_seconds=args.scan_seconds, **kwargs)
     posts = remember_scan(state, collection, fresh, save=not args.plan)
     report = {"collection": collection, "scanned": len(fresh), "scan_end": end,
               "last_scanned": fresh[-1]["id"] if fresh else None}
@@ -244,9 +386,12 @@ def run_pipeline(state: Path, args: argparse.Namespace) -> dict:
         collection, posts, report = scan_posts(state, args)
         if args.command == "scan":
             return report
-    elif args.ids and args.command == "process":
+    elif args.command == "inspect":
+        collection, posts, report = None, [args.video], {}
+    elif args.ids and args.command in {"process", "capture"}:
         collection = None
-        posts = [{"id": value} for value in dict.fromkeys(args.ids)]
+        posts = [({"id": value, "url": f"https://www.youtube.com/watch?v={value[3:]}", "kind": "youtube"}
+                  if value.startswith("yt:") else {"id": value}) for value in dict.fromkeys(args.ids)]
         report = {}
     else:
         collection, posts = saved_scan(state, args.collection)
@@ -258,8 +403,11 @@ def run_pipeline(state: Path, args: argparse.Namespace) -> dict:
                 raise ValueError(f"POST_ID not in the scanned collection: {', '.join(sorted(missing))}")
             posts = [indexed[value] for value in dict.fromkeys(args.ids)]
         report = {"collection": collection, "inventory_count": inventory_count}
-    with KnowledgeGraph(state) if args.command != "download" and not args.plan else nullcontext() as graph:
-        run = _usage_run(state, args) if args.command in {"process", "sync"} and not args.plan else None
+    if collection is not None and args.command in {"download", "capture"}:
+        if bool(playlist_url(collection)) != (args.command == "capture"):
+            raise ValueError("use `capture` for YouTube captions or `download` for Instagram media")
+    with KnowledgeGraph(state) if args.command not in {"download", "capture", "inspect"} and not args.plan else nullcontext() as graph:
+        run = _usage_run(state, args) if args.command in {"process", "sync", "inspect"} and not args.plan else None
         result = run_batch(state, graph, args, collection, posts, report, run=run)
         if run:
             result["usage"] = run.summary()
@@ -284,6 +432,8 @@ def run_batch(state: Path, graph: KnowledgeGraph | None, args: argparse.Namespac
         raise RuntimeError("media deferral state must not be symlinked")
     backoff_path = state / "media-backoff.json"
     backoff = read_json(backoff_path)["retry_after"] if backoff_path.exists() else 0
+    captions_backoff_path = state / "caption-backoff.json"
+    captions_backoff = read_json(captions_backoff_path)["retry_after"] if captions_backoff_path.exists() else 0
     guarded_download = Lock()
 
     def fetch(directory, post, collection):
@@ -300,8 +450,24 @@ def run_batch(state: Path, graph: KnowledgeGraph | None, args: argparse.Namespac
                 raise
             (deferrals / f"{post['id']}.json").unlink(missing_ok=True)
 
+    def captions(post, collection):
+        nonlocal captions_backoff
+        with guarded_download:
+            if captions_backoff > time():
+                raise CaptionUnavailable("access_blocked", "YouTube caption cooldown is active", retryable=True)
+            try:
+                evidence = capture_captions(post, collection)
+            except CaptionUnavailable as exc:
+                if exc.reason == "access_blocked" and exc.retryable:
+                    captions_backoff = int(time()) + 3600
+                    write_report(captions_backoff_path, {"retry_after": captions_backoff})
+                raise
+            (deferrals / f"{post['id']}.json").unlink(missing_ok=True)
+            return evidence
+
     for post in posts:
         value, url = post["id"], post.get("url")
+        youtube = value.startswith("yt:")
         try:
             directory = post_path(state, value)
             evidence = directory / "evidence.json"
@@ -311,18 +477,28 @@ def run_batch(state: Path, graph: KnowledgeGraph | None, args: argparse.Namespac
                 raise RuntimeError("post artifacts must not be symlinked")
             if retry_unresolved:
                 if not final.is_file():
-                    raise RuntimeError("--retry-unresolved requires a completed Reel report")
+                    raise RuntimeError("--retry-unresolved requires a completed report")
                 if not any(link["status"] in {"unresolved", "retryable"} for link in read_json(final)["links"]):
                     report["skipped"].append(value)
                     continue
-            elif final.is_file() and not args.refresh_project:
+            elif final.is_file() and not args.refresh_project and args.command != "inspect":
                 report["skipped"].append(value)
                 continue
             if args.refresh_project and not final.is_file():
-                raise RuntimeError("--refresh-project requires a completed Reel report")
+                raise RuntimeError("--refresh-project requires a completed report")
             have_evidence = evidence.is_file()
             if getattr(args, "links_only", False) and (not have_evidence or not (directory / "analysis.json").is_file()):
                 report["waiting_extraction"].append(value)
+                continue
+            if (youtube and args.command == "download") or (not youtube and args.command == "capture"):
+                raise ValueError("use `capture` for YouTube captions or `download` for Instagram media")
+            if args.command == "capture" and have_evidence:
+                report["skipped"].append(value)
+                continue
+            needs_captions = youtube and not (have_evidence or args.refresh_project or retry_unresolved)
+            if needs_captions and captions_backoff > time():
+                report["deferred"].append({"id": value, "url": url, "stage": "captions",
+                                           "reason": "access_blocked", "retry_after": captions_backoff})
                 continue
             have_download = download.is_dir()
             if download.exists() and not have_download:
@@ -335,17 +511,17 @@ def run_batch(state: Path, graph: KnowledgeGraph | None, args: argparse.Namespac
             if args.command == "download" and (have_evidence or have_download):
                 report["skipped"].append(value)
                 continue
-            needs_download = not (have_evidence or have_download or args.refresh_project or retry_unresolved)
+            needs_download = not (youtube or have_evidence or have_download or args.refresh_project or retry_unresolved)
             if needs_download and args.command == "process":
                 if args.ids:
-                    raise RuntimeError("no local download or evidence; run ig-sync download first")
+                    raise RuntimeError("no local download or evidence; run saved-sync download first")
                 report["waiting_download"].append(value)
                 continue
             if needs_download and backoff > time():
                 report["deferred"].append({"id": value, "url": url, "stage": "download",
                                            "reason": "rate_limited", "retry_after": backoff})
                 continue
-            if (needs_download and not getattr(args, "retry_deferred", False)
+            if ((needs_download or needs_captions) and not getattr(args, "retry_deferred", False)
                     and (marker := deferrals / f"{value}.json").is_file()
                     and (deferred := read_json(marker))["retry_after"] > time()):
                 report["deferred"].append(deferred)
@@ -360,16 +536,97 @@ def run_batch(state: Path, graph: KnowledgeGraph | None, args: argparse.Namespac
         if graph is not None:
             report["graph"] = graph.stats()
         return report
+    # Pre-capture & batch-extract short Instagram Reels in groups of up to 3 to amortize prompt tokens.
+    pre_downloaded: set[str] = set()
+    batch_eligible = (
+        args.command in {"process", "sync"}
+        and not getattr(args, "links_only", False)
+        and not args.refresh_project
+        and not retry_unresolved
+        and len(work) >= 2
+    )
+    if batch_eligible:
+        def _acquire_only(post, directory, needs_download):
+            value = post["id"]
+            if needs_download:
+                print(f"Downloading {value}", file=sys.stderr, flush=True)
+                directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+                fetch(directory, post, collection)
+                pre_downloaded.add(value)
+            ev_path = directory / "evidence.json"
+            if not value.startswith("yt:") and not ev_path.is_file() and (directory / "download" / "video").is_file():
+                print(f"Capturing {value}", file=sys.stderr, flush=True)
+                with TemporaryDirectory(dir=directory) as temporary:
+                    scratch = Path(temporary)
+                    ev = capture_video(directory, scratch, scratch)
+                    for frame in ev["frames"]:
+                        os.replace(scratch / frame["file"], directory / frame["file"])
+                    write_report(ev_path, ev)
+
+        short_ig = [item for item in work if not item[0]["id"].startswith("yt:")]
+        if len(short_ig) >= 2:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(_acquire_only, post, directory, needs_dl) for post, directory, needs_dl, _ in short_ig]
+                for (post, directory, needs_dl, uncaptured), fut in zip(short_ig, futs):
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass  # Let the main per-post loop handle and report download/capture errors uniformly.
+            to_batch = []
+            for post, directory, _, _ in short_ig:
+                value = post["id"]
+                ev_path = directory / "evidence.json"
+                an_path = directory / "analysis.json"
+                if not ev_path.is_file():
+                    continue
+                cp = read_json(an_path) if an_path.is_file() else {}
+                if cp.get("extraction_revision") == _EXTRACTION_REVISION:
+                    continue
+                ev = read_json(ev_path)
+                text_len = len(ev.get("caption") or "") + len(ev.get("transcript") or "")
+                if text_len <= 3500 and len(ev.get("frames") or ()) <= 3:
+                    to_batch.append((value, ev, directory))
+            effort = args.effort or "low"
+            for start in range(0, len(to_batch), 3):
+                chunk = to_batch[start:start + 3]
+                if len(chunk) < 2:
+                    break
+                print(f"Batch extracting {', '.join(pid for pid, _, _ in chunk)}", file=sys.stderr, flush=True)
+                try:
+                    extracted = extract_batch(chunk, args.model, effort, run=run)
+                except ModelStop:
+                    break
+                for pid, _, directory in chunk:
+                    if pid in extracted:
+                        write_report(directory / "analysis.json", {
+                            "model": args.model, "effort": effort,
+                            "extraction_revision": _EXTRACTION_REVISION, "analysis": extracted[pid],
+                        })
     prepared_reports = []
     with ThreadPoolExecutor(max_workers=2) as pool:
-        prepared = [pool.submit(prepare_post, directory, post, collection, args, needs_download, run, fetch=fetch)
+        prepared = [pool.submit(prepare_post, directory, post, collection, args,
+                                needs_download and post["id"] not in pre_downloaded, run,
+                                fetch=fetch, captions=captions)
                     for post, directory, needs_download, _ in work]
         for (post, directory, needs_download, uncaptured), future in zip(work, prepared):
             value, url = post["id"], post.get("url")
             try:
                 ready = future.result()
-                if ready is not None:
+                if args.command == "inspect" and ready is not None:
+                    report["inspection"] = ready
+                elif ready is not None:
                     prepared_reports.append((directory, ready))
+            except CaptionUnavailable as exc:
+                failure = {"id": value, "url": url, "stage": "captions", "reason": exc.reason,
+                           "retryable": exc.retryable, "error": str(exc)}
+                if exc.reason in {"captions_missing", "video_unavailable", "access_blocked"}:
+                    shared_stop = exc.reason == "access_blocked" and exc.retryable
+                    failure["retry_after"] = captions_backoff if shared_stop else int(time()) + 86400
+                    if not shared_stop:
+                        deferrals.mkdir(mode=0o700, exist_ok=True)
+                        write_report(deferrals / f"{value}.json", failure)
+                    report["deferred"].append(failure)
+                report["failed"].append(failure)
             except PublicMediaUnavailable as exc:
                 deferrals.mkdir(mode=0o700, exist_ok=True)
                 deferred = {"id": value, "url": url, "stage": "download", "reason": "public_media_inaccessible",
@@ -398,7 +655,7 @@ def run_batch(state: Path, graph: KnowledgeGraph | None, args: argparse.Namespac
             if uncaptured and evidence.is_file():
                 report["captured"].append({"id": value, "url": url, "evidence": str(evidence)})
     if prepared_reports:
-        _enrich_posts(graph, prepared_reports, args.refresh_project, run, report, retry_unresolved=retry_unresolved)
+        _enrich_posts(state, graph, prepared_reports, args.refresh_project, run, report, retry_unresolved=retry_unresolved)
     if graph is not None:
         report["graph"] = graph.stats()
     return report
@@ -420,7 +677,7 @@ def clean(state: Path, *, raw: bool, apply: bool) -> dict:
             raise RuntimeError("download directory must not be symlinked")
         files = [download / "video", download / "metadata.json"]
         if raw:
-            files += [directory / "evidence.json"]
+            files += [directory / "evidence.json", directory / "analysis-sections.json"]
             files += [frame for frame in sorted(directory.glob("frame-*.jpg"))
                       if re.fullmatch(r"frame-[0-9]+\.jpg", frame.name)]
         present = []
@@ -455,8 +712,8 @@ def _state() -> Path:
 
 
 def collection_url(value: str) -> str:
-    if (url := _saved_url(value)) is None:
-        raise argparse.ArgumentTypeError("expected an HTTPS Instagram Saved view URL")
+    if (url := canonical_collection(value)) is None:
+        raise argparse.ArgumentTypeError("expected an HTTPS Instagram Saved or YouTube playlist URL")
     return url
 
 
@@ -505,7 +762,10 @@ def _review_source(source: dict) -> dict:
     for gap in gaps:
         if gap["id"] in requests:
             gap["human_review"] = requests[gap["id"]]
-    return {"id": source["id"], "url": source["url"], "findings": findings, "gaps": gaps}
+    result = {"id": source["id"], "url": source["url"], "findings": findings, "gaps": gaps}
+    if "caption_coverage" in source["analysis"]:
+        result["caption_coverage"] = source["analysis"]["caption_coverage"]
+    return result
 
 
 def _review_queue(state: Path, queue: str) -> dict:
@@ -606,6 +866,16 @@ def _curate_projects(state: Path, args: argparse.Namespace) -> dict:
                         need_cache.remove(key)
                 if not need_cache:
                     break
+        for candidate in work.values():
+            if candidate["refs"] and not candidate["evidence"]:
+                for _, row in candidate["refs"]:
+                    link = row.get("link") or {}
+                    quote = link.get("source_quote")
+                    source = _safe_url(link.get("source_url"))
+                    if (link.get("status") == "verified" and source and _official(candidate["url"], source)
+                            and _text(quote, 400) and len(quote.strip()) >= 24):
+                        candidate["evidence"] = [{"url": source, "quote": quote.strip()}]
+                        break
         reuse = [candidate for candidate in work.values() if candidate["refs"] and candidate["cached"]]
         fresh = sorted((candidate for candidate in work.values() if candidate["refs"] and not candidate["cached"]),
                        key=lambda candidate: bool(candidate.get("pending")))
@@ -738,55 +1008,210 @@ def _review_command(state: Path, args: argparse.Namespace) -> dict:
     return _review_source(source)
 
 
+def _status_command(state: Path) -> dict:
+    """Summarize active collections, pipeline backlog, graph size, and reclaimable disk."""
+    now = int(time())
+    inv_path = state / "inventory.json"
+    active = None
+    collections_summary = {}
+    deferrals = state / "media-deferred"
+    if inv_path.is_file() and not inv_path.is_symlink():
+        inv = read_json(inv_path)
+        active = inv.get("active")
+        for url, posts in inv.get("collections", {}).items():
+            reported = captured = downloaded = deferred = unprocessed = 0
+            for post in posts:
+                pid = post["id"]
+                d = post_path(state, pid)
+                if (d / "report.json").is_file():
+                    reported += 1
+                else:
+                    unprocessed += 1
+                    if (d / "evidence.json").is_file():
+                        captured += 1
+                    elif (d / "download" / "video").is_file():
+                        downloaded += 1
+                    marker = deferrals / f"{pid}.json"
+                    if marker.is_file() and not marker.is_symlink():
+                        try:
+                            if read_json(marker).get("retry_after", 0) > now:
+                                deferred += 1
+                        except (OSError, ValueError):
+                            pass
+            collections_summary[url] = {
+                "total": len(posts), "reported": reported, "unprocessed": unprocessed,
+                "captured_only": captured, "downloaded_only": downloaded, "deferred": deferred,
+            }
+    reclaimable_bytes = 0
+    reclaimable_reels = 0
+    posts_root = state / "posts"
+    if posts_root.is_dir() and not posts_root.is_symlink():
+        for d in posts_root.iterdir():
+            if d.is_symlink() or not d.is_dir() or not (d / "report.json").is_file():
+                continue
+            dl = d / "download"
+            if dl.is_dir() and not dl.is_symlink():
+                reclaimable_reels += 1
+                for f in dl.iterdir():
+                    if f.is_file() and not f.is_symlink():
+                        reclaimable_bytes += f.stat().st_size
+    cooldowns = {}
+    for label, filename in (("instagram_download", "media-backoff.json"), ("youtube_captions", "caption-backoff.json")):
+        p = state / filename
+        if p.is_file() and not p.is_symlink():
+            try:
+                until = read_json(p).get("retry_after", 0)
+                if until > now:
+                    cooldowns[label] = {"retry_after": until, "seconds_remaining": until - now}
+            except (OSError, ValueError):
+                pass
+    with KnowledgeGraph(state, read_only=True) as graph:
+        graph_stats = graph.stats()
+    return {
+        "state": str(state),
+        "active_collection": active,
+        "collections": collections_summary,
+        "graph": graph_stats,
+        "reclaimable_downloads": {"reels": reclaimable_reels, "bytes": reclaimable_bytes},
+        "cooldowns": cooldowns,
+    }
+
+
+def _doctor_command(cdp_port: int | None = None) -> dict:
+    """Check local binaries, Python extras, Chrome connectivity, and model backends."""
+    import importlib.util
+    import shutil
+    from ig_agy import resolve_binary, resolve_profiles
+    from ig_chrome import _cdp_endpoint, _relay_endpoints
+
+    tools = {name: shutil.which(name) for name in ("yt-dlp", "ffmpeg", "ffprobe", "omp")}
+    agy_bin = resolve_binary()
+    tools["agy"] = shutil.which(agy_bin) or (agy_bin if Path(agy_bin).is_file() else None)
+    packages = {
+        pkg: importlib.util.find_spec(pkg) is not None
+        for pkg in ("faster_whisper", "websockets", "youtube_transcript_api")
+    }
+    relays = list(_relay_endpoints())
+    chrome_info: dict[str, object] = {"omp_relays": len(relays)}
+    if cdp_port is not None:
+        try:
+            _, targets = _cdp_endpoint(cdp_port)
+            chrome_info["cdp_port"] = {"port": cdp_port, "ok": True, "tabs": len(targets)}
+        except RuntimeError as exc:
+            chrome_info["cdp_port"] = {"port": cdp_port, "ok": False, "error": str(exc)}
+    profiles = resolve_profiles()
+    t3_profiles = [str(p) for p in profiles if p is not None and ".t3" in p.parts]
+    custom_profiles = [str(p) for p in profiles if p is not None and ".t3" not in p.parts]
+    backends = {
+        "agy": {
+            "available": bool(tools["agy"]),
+            "t3_profiles": len(t3_profiles),
+            "custom_profiles": len(custom_profiles),
+            "default_home_fallback": None in profiles,
+        },
+        "omp": {"available": bool(tools["omp"])},
+        "openai": {
+            "openai_api_key_set": bool(os.getenv("OPENAI_API_KEY")),
+            "brave_search_api_key_set": bool(os.getenv("BRAVE_SEARCH_API_KEY")),
+        },
+    }
+    issues = []
+    notes = []
+    if not packages["faster_whisper"]:
+        issues.append("Install Instagram transcription extra: uv tool install --reinstall '.[instagram]'")
+    for binary in ("yt-dlp", "ffmpeg", "ffprobe"):
+        if not tools[binary]:
+            issues.append(f"Install `{binary}` via your OS package manager for Instagram video capture.")
+    if cdp_port is not None and not chrome_info["cdp_port"]["ok"]:
+        issues.append(f"Chrome CDP port {cdp_port} is not reachable.")
+    if not relays and cdp_port is None:
+        notes.append("No live OMP Chrome relay detected (only needed during `scan`/`sync`; pass `--cdp-port 9222` for standalone Chrome).")
+    if not any((backends["agy"]["available"], backends["omp"]["available"],
+                backends["openai"]["openai_api_key_set"] and backends["openai"]["brave_search_api_key_set"])):
+        issues.append("Configure at least one model backend: `agy` (run `agy login` or sign into T3 Code), `omp`, or OPENAI_API_KEY + BRAVE_SEARCH_API_KEY.")
+    return {"ok": not issues, "tools": tools, "packages": packages, "chrome": chrome_info,
+            "model_backends": backends, "issues": issues, "notes": notes}
+
+
 def main() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(
-        prog="ig-sync",
-        description="Turn Instagram Saved Reels into project links, techniques, and reviewed agent skills.",
-        epilog="Open one Saved Collection (or All Posts) in signed-in Chrome with the OMP relay. "
-               "Use 'scan', 'download', and 'process' separately, or 'sync' for all three.",
+        prog="saved-sync",
+        description="Inspect Instagram and YouTube videos, or ingest collections into a local graph and reviewed skills.",
+        epilog="One video: saved-sync inspect --help. Collections: open a Saved view or playlist in Chrome, "
+               "or pass its URL to sync --collection. Use scan, download (Instagram) or capture (YouTube), "
+               "and process for separate stages. Search existing knowledge with saved-sync graph find QUERY.",
     )
     parser.add_argument("--state", type=Path, default=_state(), metavar="DIR",
                         help="private shared state (default: $XDG_STATE_HOME/ig-sync or ~/.local/state/ig-sync)")
     commands = parser.add_subparsers(dest="command", required=True)
-    scan = commands.add_parser("scan", help="save and print Reel URLs from an open Saved view")
+    scan = commands.add_parser("scan", help="save and print video URLs from a Saved view or playlist")
     scan.set_defaults(plan=False)
-    download = commands.add_parser("download", help="save raw videos from the saved inventory")
-    process = commands.add_parser("process", help="extract findings from local downloads or evidence")
-    batch = commands.add_parser("sync", help="scan, download and process the next batch")
-    for command in (scan, download, process, batch):
+    download = commands.add_parser("download", help="save raw Instagram videos from the saved inventory")
+    caption = commands.add_parser("capture", help="save native English captions for YouTube videos")
+    process = commands.add_parser("process", help="extract findings from local media or YouTube captions")
+    inspection = commands.add_parser(
+        "inspect",
+        help="summarize or ask about one video without updating the knowledge graph",
+        description="Return cited notes for one YouTube video or public Instagram video. Reuse local evidence "
+                    "or fetch it directly without scanning a collection. YouTube uses native English captions; "
+                    "Instagram uses local English transcription and sampled frames.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  saved-sync inspect 'https://youtu.be/VIDEO_ID'
+  saved-sync inspect 'https://www.instagram.com/reel/REEL_ID/' --focus 'What settings are shown?'
+
+Read inspection.notes in the JSON output; inspection.status=not_found means the
+evidence did not support an answer. Cite the returned evidence. Inspection retains
+raw evidence and usage, but does not run project lookup or write to the graph or skills.""",
+    )
+    inspection.set_defaults(limit=1, after=None, plan=False, refresh_project=None)
+    inspection.add_argument("video", type=_inspection_source, metavar="VIDEO_URL")
+    inspection.add_argument("--focus", metavar="QUESTION", help="return only evidence that answers this question")
+    batch = commands.add_parser("sync", help="scan and process the next batch; acquire source evidence as needed")
+    for command in (scan, download, caption, process, batch):
         command.add_argument("--collection", type=collection_url, metavar="URL",
-                             help="Instagram Saved URL (offline stages default to the last scanned collection)")
+                             help="Instagram Saved or YouTube playlist URL (offline stages default to the last scan)")
     for command in (scan, batch):
-        command.add_argument("--scan", type=scan_limit, metavar="N|all", help="maximum candidate Reels (default: all)")
+        command.add_argument("--source", choices=("instagram", "youtube"),
+                             help="choose the platform when discovering a tab; default: Instagram or URL platform")
+        command.add_argument("--scan", type=scan_limit, metavar="N|all", help="maximum candidate videos (default: all)")
         command.add_argument("--scan-seconds", type=int, default=120, help="inventory time budget (default: 120)")
-        command.add_argument("--cdp-port", type=int, help="dedicated Chrome's local DevTools port instead of the OMP relay")
-    for command in (download, process, batch):
+        command.add_argument("--new-only", action="store_true",
+                             help="stop scrolling once already-scanned items from this collection are reached")
+    for command in (download, caption, process, batch):
         command.set_defaults(ids=(), after=None, plan=False, refresh_project=None)
-        command.add_argument("--limit", type=int, help="attempt at most N Reels, 1–20 (default: 10 or all explicit IDs)")
-    batch.add_argument("--after", type=post_id, metavar="POST_ID", help="start below this Reel in the inventory")
+        command.add_argument("--limit", type=int, help="attempt at most N videos, 1–20 (default: 10 or all explicit IDs)")
+    batch.add_argument("--after", type=source_id, metavar="POST_ID", help="start below this video in the inventory")
     batch.add_argument("--plan", action="store_true", help="preview the next batch without writing artifacts")
     download.add_argument("ids", nargs="*", type=post_id, metavar="POST_ID")
     download.add_argument("--retry-deferred", action="store_true", help="retry explicitly selected public-media deferrals once")
-    process.add_argument("ids", nargs="*", type=post_id, metavar="POST_ID")
+    caption.add_argument("ids", nargs="*", type=source_id, metavar="YOUTUBE_URL_OR_YT_ID")
+    caption.add_argument("--retry-deferred", action="store_true", help="retry explicitly selected caption deferrals once")
+    process.add_argument("ids", nargs="*", type=source_id, metavar="POST_ID_OR_YOUTUBE_URL")
     process.add_argument("--refresh-project", metavar="NAME", help="recheck one named project in a completed report")
     process.add_argument("--links-only", action="store_true", help="reuse saved extraction even after an extractor update")
     process.add_argument("--retry-unresolved", action="store_true", help="retry unresolved links in completed reports without re-extraction")
+    for command in (scan, batch, process):
+        command.add_argument("--cdp-port", type=int, help="dedicated Chrome's local DevTools port instead of the OMP relay")
     for command in (batch, process):
-        command.add_argument("--model", default="openai-codex/gpt-6-luna", help="OMP vision model")
-        command.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="low")
-    cleanup = commands.add_parser("clean", help="preview or remove local artifacts of completed Reels")
+        command.add_argument("--visual", action="store_true", help="use Chrome for specific unresolved YouTube screen details")
+    for command in (batch, process, inspection):
+        command.add_argument("--model", default="openai-codex/gpt-6-luna", help="OMP extraction model")
+        command.add_argument("--effort", choices=("off", "low", "medium", "high", "xhigh", "max"),
+                             help="first-pass effort (default: off for YouTube, low for Instagram)")
+    cleanup = commands.add_parser("clean", help="preview or remove local artifacts of completed videos")
     cleanup.add_argument("--raw", action="store_true", help="also remove sampled frames and full raw evidence")
     cleanup.add_argument("--apply", action="store_true", help="delete the listed files; default is preview")
-    show = commands.add_parser("show", help="show a single completed Reel report")
+    show = commands.add_parser("show", help="show a single completed video report")
     shortlist = commands.add_parser("shortlist", help="list compact pending candidates; review for full evidence")
-    shortlist.add_argument("ids", nargs="+", type=post_id, metavar="POST_ID")
+    shortlist.add_argument("ids", nargs="+", type=source_id, metavar="POST_ID")
     project_gate = commands.add_parser("curate-projects", help="inspect official sources, then run a separate project gate")
-    project_gate.add_argument("ids", nargs="+", type=post_id, metavar="POST_ID")
+    project_gate.add_argument("ids", nargs="+", type=source_id, metavar="POST_ID")
     project_gate.add_argument("--reassess", action="store_true", help="rerun usefulness decisions using cached first-party evidence")
-    show.add_argument("id", type=post_id, metavar="POST_ID")
+    show.add_argument("id", type=source_id, metavar="POST_ID")
     review = commands.add_parser("review", help="inspect, curate, or queue findings for a next decision")
-    review.add_argument("id", nargs="?", type=post_id, metavar="POST_ID")
+    review.add_argument("id", nargs="?", type=source_id, metavar="POST_ID")
     action = review.add_mutually_exclusive_group()
     action.add_argument("--keep", metavar="FINDING_ID", help="admit one finding to the graph")
     action.add_argument("--leave", metavar="FINDING_ID", help="leave a finding only in its report")
@@ -807,10 +1232,10 @@ def main() -> int:
     draft.add_argument("--use-when", required=True, help="concrete task that should trigger this skill")
     draft.add_argument("--existing-skill-dir", action="append", type=Path, default=[], metavar="DIR",
                        help="also consider shallow SKILL.md metadata in this native skill directory")
-    draft.add_argument("ids", nargs="+", type=post_id, metavar="POST_ID")
-    for command in (process, batch, draft, project_gate):
-        command.add_argument("--model-backend", choices=("omp", "openai"), default="omp",
-                             help="OMP subscription or standalone OpenAI API + Brave Search (default: omp)")
+    draft.add_argument("ids", nargs="+", type=source_id, metavar="POST_ID")
+    for command in (process, batch, inspection, draft, project_gate):
+        command.add_argument("--model-backend", choices=("auto", "omp", "agy", "openai"), default="auto",
+                             help="auto (OMP with agy gemini-4-neon/low fallback), omp, agy, or openai (default: auto)")
         command.add_argument("--usage-run", help="reuse one budget and usage ledger across CLI invocations")
         command.add_argument("--max-launches", type=int, default=16, help="model launches per run (default: 16)")
         command.add_argument("--max-tokens", type=int, default=150_000, help="metered tokens per run (default: 150000)")
@@ -827,25 +1252,40 @@ def main() -> int:
     graph_cmd = commands.add_parser("graph", help="inspect or prune the derived knowledge graph")
     graphs = graph_cmd.add_subparsers(dest="graph_command", required=True)
     graphs.add_parser("stats")
-    find = graphs.add_parser("find", help="find projects, techniques, or knowledge with Reel provenance")
+    find = graphs.add_parser("find", help="find projects, techniques, or knowledge with video provenance")
     find.add_argument("query")
+    find.add_argument("--brief", action="store_true", help="bounded agent-readable JSON, without graph neighbors")
     prune = graphs.add_parser("prune", help="preview index pruning unless --apply is given")
     prune.add_argument("--keep", type=int, required=True, help="maximum active nodes to keep")
     prune.add_argument("--apply", action="store_true")
+    commands.add_parser("status", help="show active collection, backlog counts, graph stats, and reclaimable disk")
+    doctor = commands.add_parser("doctor", help="check installed tools, Python extras, Chrome, and model backends")
+    doctor.add_argument("--cdp-port", type=int, help="also verify a dedicated local Chrome CDP port")
+
     args = parser.parse_args()
+    if args.command == "inspect" and args.focus is not None:
+        if not _text(args.focus, 1_000):
+            parser.error("--focus requires a nonempty question of at most 1000 characters without private links")
+        args.focus = args.focus.strip()
     if args.command in {"scan", "sync"} and not 10 <= args.scan_seconds <= 600:
         parser.error("require 10 <= --scan-seconds <= 600")
-    if args.command in {"scan", "sync"} and args.cdp_port is not None and not 1 <= args.cdp_port <= 65535:
+    if args.command in {"scan", "sync", "process", "doctor"} and args.cdp_port is not None and not 1 <= args.cdp_port <= 65535:
         parser.error("--cdp-port must be in 1..65535")
-    if args.command == "download" and len(set(args.ids)) > 20:
-        parser.error("download takes at most 20 distinct IDs")
-    if args.command == "download" and args.retry_deferred and not args.ids:
+    if args.command in {"scan", "sync"} and args.source and args.collection:
+        if (args.source == "youtube") != bool(playlist_url(args.collection)):
+            parser.error("--source does not match --collection")
+    if args.command in {"download", "capture"} and len(set(args.ids)) > 20:
+        parser.error(f"{args.command} takes at most 20 distinct IDs")
+    if args.command in {"download", "capture"} and args.retry_deferred and not args.ids:
         parser.error("--retry-deferred requires explicit POST_IDs")
-    if args.command in {"download", "process", "sync"} and args.limit is not None and not 1 <= args.limit <= 20:
+    if args.command == "capture" and (any(not value.startswith("yt:") for value in args.ids)
+                                      or (args.ids and args.collection)):
+        parser.error("select YouTube URLs/yt:IDs or a YouTube playlist, not both")
+    if args.command in {"download", "capture", "process", "sync"} and args.limit is not None and not 1 <= args.limit <= 20:
         parser.error("require 1 <= --limit <= 20")
     if args.command == "curate-projects" and len(set(args.ids)) > 20:
         parser.error("curate-projects takes at most 20 distinct IDs")
-    if args.command in {"process", "sync", "draft", "curate-projects"} and (
+    if args.command in {"process", "sync", "inspect", "draft", "curate-projects"} and (
         args.max_launches < 1 or args.max_tokens < 1 or not math.isfinite(args.max_cost) or args.max_cost < 0.000001
     ):
         parser.error("model limits must be positive and --max-cost must be at least 0.000001")
@@ -885,8 +1325,10 @@ def main() -> int:
             parser.error("--until is required for a deferred evaluation only")
         if (args.ask is not None) != (args.needs_human is not None):
             parser.error("--ask is required for a new human request only")
-    read_only = (args.command == "show"
-                 or args.command == "shortlist"
+    if args.command == "doctor":
+        print(json.dumps(_doctor_command(args.cdp_port), ensure_ascii=False, indent=2))
+        return 0
+    read_only = (args.command in {"show", "shortlist", "status"}
                  or (args.command == "review" and not review_write)
                  or (args.command == "sync" and args.plan)
                  or (args.command == "clean" and not args.apply)
@@ -894,7 +1336,9 @@ def main() -> int:
                  or (args.command == "graph" and not getattr(args, "apply", False)))
     try:
         with locked_state(args.state, read_only=read_only) as state:
-            if args.command == "show":
+            if args.command == "status":
+                report = _status_command(state)
+            elif args.command == "show":
                 report = _reports(state, [args.id])[0]
             elif args.command == "shortlist":
                 report = _shortlist(state, args.ids)
@@ -933,14 +1377,26 @@ def main() -> int:
                     if args.graph_command == "stats":
                         report = graph.stats()
                     elif args.graph_command == "find":
-                        report = graph.find(args.query)
+                        report = graph.find(args.query, compact=args.brief)
+                        if args.brief:
+                            matches = []
+                            for match in report["matches"]:
+                                link = match["link"] or {}
+                                matches.append({
+                                    "label": match["label"], "kind": match["kind"], "detail": match["detail"],
+                                    "url": link.get("url") if link.get("status") == "verified" else None,
+                                    "sources": [source["id"] for source in match["sources"]],
+                                })
+                            print(json.dumps({"matches": matches}, ensure_ascii=False, indent=2))
+                            return 0
                     else:
                         report = graph.prune(args.keep, args.apply)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 2
     print(json.dumps(report, ensure_ascii=False))
-    return int(bool(report.get("failed") or report.get("usage", {}).get("stopped")))
+    return int(bool(report.get("failed") or report.get("usage", {}).get("stopped")
+                    or (args.command == "inspect" and report.get("deferred"))))
 
 
 if __name__ == "__main__":
