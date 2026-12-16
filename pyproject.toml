@@ -1,5 +1,5 @@
 [project]
-name = "yt-cortex"
+name = "ig-sync"
 version = "0.1.0"
 description = "Turn saved Instagram and YouTube videos into a local knowledge graph and reviewable agent skills."
 readme = "README.md"
