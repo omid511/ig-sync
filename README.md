@@ -1,4 +1,4 @@
-# ig-sync (`saved-sync`)
+# saved-sync
 
 [![CI](https://github.com/omid511/ig-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/omid511/ig-sync/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
@@ -33,13 +33,13 @@ Requires Linux, Python 3.11+, [uv](https://docs.astral.sh/uv/), and Google Chrom
 
 ```sh
 # 1. Install (Instagram + YouTube)
-uv tool install 'ig-sync[instagram] @ git+https://github.com/omid511/ig-sync.git'
+uv tool install 'saved-sync[instagram] @ git+https://github.com/omid511/ig-sync.git'
 
 #    Or from a local checkout (editable for development):
 uv tool install -e '.[instagram]'
 
 #    YouTube-only (captions only, no yt-dlp/ffmpeg/Whisper needed):
-uv tool install 'ig-sync @ git+https://github.com/omid511/ig-sync.git'
+uv tool install 'saved-sync @ git+https://github.com/omid511/ig-sync.git'
 
 # 2. Verify binaries, Python extras, Chrome, and model backends
 saved-sync doctor

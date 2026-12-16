@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/ig-sync
+      url: https://pypi.org/p/saved-sync
     permissions:
       id-token: write
     steps:
