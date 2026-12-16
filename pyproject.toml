@@ -32,6 +32,7 @@ include = [
     "yt_windows.py",
     "ig_agy.py",
     "ig_analyze.py",
+    "ig_api.py",
     "ig_chrome.py",
     "ig_draft.py",
     "ig_enrich.py",

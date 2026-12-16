@@ -14,8 +14,12 @@ class ModelStop(RuntimeError):
     """Stop launching model work for this run."""
 
 
-_QUOTA = re.compile(r"usage_limit_reached|insufficient_quota|rate_limit_exceeded|"
-                    r"(?:usage|rate|quota) limit (?:reached|exceeded)|(?:HTTP|status)\s*429", re.I)
+_QUOTA = re.compile(
+    r"usage_limit_reached|insufficient_quota|rate_limit_exceeded|resource_exhausted|"
+    r"billing_hard_limit|quota_exceeded|quota reached|credit balance|out of credits|"
+    r"free-models-per-day|(?:usage|rate|quota) limit (?:reached|exceeded)|(?:HTTP|status|code)\s*(?:429|402)",
+    re.I,
+)
 _TOKENS = ("input", "output", "cacheRead", "cacheWrite")
 
 
@@ -122,7 +126,7 @@ class ModelRun:
                 self._stop("provider quota or rate limit reached")
             if result.returncode == 3:
                 self._stop("model per-launch cost cap reached")
-            if result.returncode and self.backend in {"openai", "agy", "auto"}:
+            if result.returncode and self.backend in {"openai", "google", "openrouter", "api", "agy", "auto"}:
                 self._stop(result.stderr or f"{self.backend} model launch failed")
             if result.returncode or not row["metered"]:
                 self._stop("model launch failed or usage not reported; inspect before starting a new run")

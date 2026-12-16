@@ -12,8 +12,40 @@ from textwrap import wrap
 from urllib.parse import parse_qsl, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ig_model import ModelRun, ModelStop, assistant_turns, model_events
+from ig_model import ModelRun, ModelStop, _QUOTA, assistant_turns, model_events
 from yt_windows import windows
+
+_EXHAUSTED_BACKENDS: set[str] = set()
+
+
+def reset_backend_state() -> None:
+    """Clear in-process exhausted backend tracking (mainly for tests)."""
+    _EXHAUSTED_BACKENDS.clear()
+
+
+def _result_healthy(result: subprocess.CompletedProcess[str] | None) -> bool:
+    if result is None or result.returncode != 0:
+        return False
+    if _QUOTA.search(result.stderr or ""):
+        return False
+    turns = list(assistant_turns(model_events(result.stdout or "")))
+    if not turns:
+        return False
+    for turn in turns:
+        if turn.get("stopReason") == "error" or _QUOTA.search(str(turn.get("errorMessage", ""))):
+            return False
+    return True
+
+
+def _result_is_quota(result: subprocess.CompletedProcess[str] | None) -> bool:
+    if result is None:
+        return False
+    if _QUOTA.search(result.stderr or ""):
+        return True
+    for turn in assistant_turns(model_events(result.stdout or "")):
+        if _QUOTA.search(str(turn.get("errorMessage", ""))):
+            return True
+    return False
 
 
 _TERRA = "gpt-6.1-terra"
@@ -117,11 +149,13 @@ def _omp(directory: Path, model: str, effort: str, prompt: str, *, frames: tuple
          sources: tuple[str, ...] = ()) -> str:
     if not re.fullmatch(r"[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)?", model) or not re.fullmatch(r"[a-z]+", effort):
         raise RuntimeError("invalid OMP model or effort")
-    if run and run.backend == "openai":
-        from ig_openai import MODEL, launch as launch_openai
+    if run and run.backend in {"openai", "google", "openrouter", "api"}:
+        from ig_api import launch as launch_api, resolve_provider
 
-        stdout = run.invoke(stage, sources, f"openai/{MODEL}",
-                            lambda cost: launch_openai(prompt, frames, search=search, effort=effort, cost=cost))
+        info = resolve_provider(run.backend)
+        label = f"{info['backend']}/{info['model']}" if info else f"{run.backend}/unconfigured"
+        stdout = run.invoke(stage, sources, label,
+                            lambda cost: launch_api(run.backend, prompt, frames, search=search, effort=effort, cost=cost))
         if search:
             return stdout
         return _terminal_text(stdout)
@@ -157,17 +191,59 @@ def _omp(directory: Path, model: str, effort: str, prompt: str, *, frames: tuple
             raise RuntimeError(f"OMP enrichment launcher failed ({type(exc).__name__})") from None
 
     def launch_with_fallback(cost):
-        try:
-            result = launch_omp(cost)
-        except RuntimeError:
-            result = None
-        if result is not None and result.returncode == 0 and list(assistant_turns(model_events(result.stdout))):
-            return result
         from ig_agy import DEFAULT_EFFORT, MODEL as AGY_MODEL, launch as launch_agy
+        from ig_api import configured_api_backends, launch as launch_api
 
-        agy_effort = effort if effort != "off" else DEFAULT_EFFORT
-        return launch_agy(directory, prompt, frames, model=AGY_MODEL, effort=agy_effort,
-                          search=search, cost=cost)
+        last_result = None
+        tried: list[str] = []
+
+        if "omp" not in _EXHAUSTED_BACKENDS:
+            tried.append("omp")
+            try:
+                result = launch_omp(cost)
+            except RuntimeError:
+                result = None
+            if _result_healthy(result):
+                return result
+            if _result_is_quota(result):
+                _EXHAUSTED_BACKENDS.add("omp")
+            if result is not None:
+                last_result = result
+
+        if "agy" not in _EXHAUSTED_BACKENDS:
+            tried.append("agy")
+            agy_effort = effort if effort != "off" else DEFAULT_EFFORT
+            result = launch_agy(directory, prompt, frames, model=AGY_MODEL, effort=agy_effort,
+                                search=search, cost=cost)
+            if _result_healthy(result):
+                return result
+            if _result_is_quota(result):
+                _EXHAUSTED_BACKENDS.add("agy")
+            last_result = result
+
+        for api_name in configured_api_backends():
+            if api_name in _EXHAUSTED_BACKENDS:
+                continue
+            tried.append(api_name)
+            result = launch_api(api_name, prompt, frames, search=search, effort=effort, cost=cost)
+            if _result_healthy(result):
+                return result
+            if _result_is_quota(result):
+                _EXHAUSTED_BACKENDS.add(api_name)
+            last_result = result
+
+        if last_result is not None:
+            hint = ""
+            if _result_is_quota(last_result) and not configured_api_backends():
+                hint = " (set OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OPENAI_BASE_URL for direct API fallback)"
+            return subprocess.CompletedProcess(
+                last_result.args, last_result.returncode or 1, last_result.stdout,
+                (last_result.stderr or f"all backends failed ({', '.join(tried)})") + hint,
+            )
+        return subprocess.CompletedProcess(
+            ["auto"], 1, json.dumps({"type": "agent_end", "isTerminal": True}) + "\n",
+            "all configured backends exhausted quota or failed (set OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OPENAI_BASE_URL)",
+        )
 
     if run is None:
         result = launch_omp(None)

@@ -25,7 +25,7 @@ flowchart LR
 - **Token-efficient by default:** Batches up to 3 short Instagram Reels per extraction call with 1080px frames, verifies explicit GitHub URLs directly via the GitHub API, caches verified links across completed reports for 90 days, and reuses official `source_quote` excerpts to skip redundant `curate-projects` web searches.
 - **Metered & budget-bounded:** Persistent per-run launch, token, and estimated-dollar caps (`--usage-run`) that fail closed on quota errors, plus automatic `agy` multi-profile failover across T3 Code subscriptions (`AGY_HOMES`).
 - **Evidence-gated admissions:** Separate tool-free usefulness gate corroborates official project docs before anything enters the graph or skill drafts.
-- **Verified offline:** 73 stdlib unit tests covering Chrome CDP scanning, batched extraction, `agy`/OpenAI/Brave transport bounds, link caching, budget latching, recovery, and review workflows.
+- **Verified offline:** 80 stdlib unit tests covering Chrome CDP scanning, batched extraction, `agy`/OpenAI/Google/OpenRouter/OpenAI-compatible/Brave transports, quota failover, link caching, budget latching, recovery, and review workflows.
 
 ## Quickstart & Install
 
@@ -66,12 +66,25 @@ Only scans and opt-in YouTube visual checks need Chrome. Scans open a temporary 
 
 ### Choose the model backend
 
-The default backend is `--model-backend auto`: it tries OMP first and automatically falls back to the standalone Antigravity CLI (`agy --model=gemini-4-neon --effort=low`) whenever OMP fails or hits quota. You can also target `--model-backend agy` directly, `--model-backend omp`, or `--model-backend openai` (with `OPENAI_API_KEY` and `BRAVE_SEARCH_API_KEY`).
+The default backend is `--model-backend auto`: it walks a quota-aware failover chain (`omp` → `agy` across all T3 profiles + default home → configured direct API keys in order: `openai` → `google` → `openrouter` → custom `api`, overrideable via `CORTEX_FALLBACK_ORDER`). When a backend hits hard quota exhaustion (`429 insufficient_quota` / `402` / `RESOURCE_EXHAUSTED` / `usage_limit_reached`), `auto` marks it exhausted for the run and immediately fails over to the next healthy provider; transient rate-limit bursts retry briefly using `Retry-After`.
+
+**No agent harness required — direct API backends:**
+
+| Backend | API Key Env | Default Endpoint & Model | Overrides |
+| --- | --- | --- | --- |
+| `--model-backend openai` | `OPENAI_API_KEY` | OpenAI Responses (`gpt-5.4-mini`), or Chat Completions if `OPENAI_BASE_URL` is set | `OPENAI_BASE_URL`, `OPENAI_MODEL` |
+| `--model-backend google` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai` (`gemini-2.5-flash`) | `GEMINI_BASE_URL`, `GEMINI_MODEL` |
+| `--model-backend openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` (`google/gemini-2.5-flash`) | `OPENROUTER_BASE_URL`, `OPENROUTER_MODEL` |
+| `--model-backend api` | `CORTEX_API_KEY` / `OPENAI_API_KEY` (optional for localhost) | Any OpenAI-compatible `/chat/completions` server (Ollama, vLLM, LiteLLM, Groq, etc.) | `CORTEX_API_BASE_URL` / `OPENAI_BASE_URL`, `CORTEX_API_MODEL` |
+
+Set `BRAVE_SEARCH_API_KEY` if you also want public web search (`project_inspection` / link resolution) via direct API backends; first-party `source_quote` evidence skips web search automatically. Run `saved-sync doctor` to inspect your active failover chain.
 
 **Multi-profile `agy` & T3 Code subscriptions:** `agy` automatically discovers T3 Code Antigravity `usage-home` profiles under `~/.t3/userdata/providers/antigravity/*/usage-home` (before falling back to your default `agy login` home) and fails over to the next profile whenever one hits quota or needs sign-in. You can override the profile list explicitly with `AGY_HOMES=/path/one:/path/two`, or disable T3 profile discovery with `AGY_USE_T3_PROFILES=0`.
 
 ```sh
 saved-sync sync --cdp-port 9222 --model-backend openai --limit 4 --usage-run first-batch
+saved-sync curate-projects POST_ID --model-backend google
+saved-sync curate-projects POST_ID --model-backend openrouter
 ```
 
 The standalone backend uses [GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini) and [Brave Search](https://api-dashboard.search.brave.com/documentation/services/web-search/index.html.md). It reserves up to roughly $0.21 for the next OpenAI request before refining the estimate with actual usage; use the default $1 cap to start. Brave fees are separate. All downloads, reports and graph data stay local by default. Local Whisper extracts English speech; enabled model providers receive sampled frames and extracted text, while public search gets project clues, not your Saved collection URL. Report and media paths are private by default; don't include them in bug reports.

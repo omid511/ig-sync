@@ -357,18 +357,31 @@ def _finish_post(graph: KnowledgeGraph, directory: Path, report: dict, links: li
 
 def scan_posts(state: Path, args: argparse.Namespace) -> tuple[str, list[dict], dict]:
     kwargs = {"cdp_port": args.cdp_port} if getattr(args, "cdp_port", None) is not None else {}
-    if getattr(args, "new_only", False):
+    source = getattr(args, "source", None)
+    target_collection = args.collection
+    existing: list[dict] = []
+    if target_collection is None:
         try:
-            _, existing = saved_scan(state, args.collection)
+            saved_url, saved_posts = saved_scan(state, None)
         except RuntimeError:
-            existing = []
+            saved_url, saved_posts = None, []
+        if saved_url:
+            is_yt = bool(playlist_url(saved_url))
+            if (source == "youtube" and is_yt) or (source != "youtube" and not is_yt):
+                target_collection = saved_url
+                existing = saved_posts
+    if getattr(args, "new_only", False):
+        if not existing:
+            try:
+                _, existing = saved_scan(state, target_collection)
+            except RuntimeError:
+                existing = []
         if existing:
             kwargs["stop_ids"] = {post["id"] for post in existing}
-    source = getattr(args, "source", None)
-    if source == "youtube" or (args.collection and playlist_url(args.collection)):
-        collection, fresh, end = collect_playlist(args.collection, args.scan, scan_seconds=args.scan_seconds, **kwargs)
+    if source == "youtube" or (target_collection and playlist_url(target_collection)):
+        collection, fresh, end = collect_playlist(target_collection, args.scan, scan_seconds=args.scan_seconds, **kwargs)
     else:
-        collection, fresh, end = collect_saved(args.collection, args.scan, videos_only=True,
+        collection, fresh, end = collect_saved(target_collection, args.scan, videos_only=True,
                                                 scan_seconds=args.scan_seconds, **kwargs)
     posts = remember_scan(state, collection, fresh, save=not args.plan)
     report = {"collection": collection, "scanned": len(fresh), "scan_end": end,
@@ -872,7 +885,9 @@ def _curate_projects(state: Path, args: argparse.Namespace) -> dict:
                     link = row.get("link") or {}
                     quote = link.get("source_quote")
                     source = _safe_url(link.get("source_url"))
-                    if (link.get("status") == "verified" and source and _official(candidate["url"], source)
+                    if not (source and _official(candidate["url"], source)):
+                        source = _safe_url(link.get("url"))
+                    if (link.get("status") in {"verified", "verified_mention"} and source and _official(candidate["url"], source)
                             and _text(quote, 400) and len(quote.strip()) >= 24):
                         candidate["evidence"] = [{"url": source, "quote": quote.strip()}]
                         break
@@ -1082,6 +1097,7 @@ def _doctor_command(cdp_port: int | None = None) -> dict:
     import importlib.util
     import shutil
     from ig_agy import resolve_binary, resolve_profiles
+    from ig_api import configured_api_backends, provider_status
     from ig_chrome import _cdp_endpoint, _relay_endpoints
 
     tools = {name: shutil.which(name) for name in ("yt-dlp", "ffmpeg", "ffprobe", "omp")}
@@ -1102,6 +1118,7 @@ def _doctor_command(cdp_port: int | None = None) -> dict:
     profiles = resolve_profiles()
     t3_profiles = [str(p) for p in profiles if p is not None and ".t3" in p.parts]
     custom_profiles = [str(p) for p in profiles if p is not None and ".t3" not in p.parts]
+    api_providers = provider_status()
     backends = {
         "agy": {
             "available": bool(tools["agy"]),
@@ -1110,10 +1127,13 @@ def _doctor_command(cdp_port: int | None = None) -> dict:
             "default_home_fallback": None in profiles,
         },
         "omp": {"available": bool(tools["omp"])},
-        "openai": {
-            "openai_api_key_set": bool(os.getenv("OPENAI_API_KEY")),
-            "brave_search_api_key_set": bool(os.getenv("BRAVE_SEARCH_API_KEY")),
-        },
+        "direct_api": api_providers,
+        "brave_search_api_key_set": bool(os.getenv("BRAVE_SEARCH_API_KEY")),
+        "auto_failover_chain": (
+            (["omp"] if tools["omp"] else [])
+            + (["agy"] if tools["agy"] else [])
+            + configured_api_backends()
+        ),
     }
     issues = []
     notes = []
@@ -1126,9 +1146,8 @@ def _doctor_command(cdp_port: int | None = None) -> dict:
         issues.append(f"Chrome CDP port {cdp_port} is not reachable.")
     if not relays and cdp_port is None:
         notes.append("No live OMP Chrome relay detected (only needed during `scan`/`sync`; pass `--cdp-port 9222` for standalone Chrome).")
-    if not any((backends["agy"]["available"], backends["omp"]["available"],
-                backends["openai"]["openai_api_key_set"] and backends["openai"]["brave_search_api_key_set"])):
-        issues.append("Configure at least one model backend: `agy` (run `agy login` or sign into T3 Code), `omp`, or OPENAI_API_KEY + BRAVE_SEARCH_API_KEY.")
+    if not backends["auto_failover_chain"]:
+        issues.append("Configure at least one model backend: OPENAI_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY, OPENROUTER_API_KEY, OPENAI_BASE_URL, `agy`, or `omp`.")
     return {"ok": not issues, "tools": tools, "packages": packages, "chrome": chrome_info,
             "model_backends": backends, "issues": issues, "notes": notes}
 
@@ -1234,8 +1253,9 @@ raw evidence and usage, but does not run project lookup or write to the graph or
                        help="also consider shallow SKILL.md metadata in this native skill directory")
     draft.add_argument("ids", nargs="+", type=source_id, metavar="POST_ID")
     for command in (process, batch, inspection, draft, project_gate):
-        command.add_argument("--model-backend", choices=("auto", "omp", "agy", "openai"), default="auto",
-                             help="auto (OMP with agy gemini-4-neon/low fallback), omp, agy, or openai (default: auto)")
+        command.add_argument("--model-backend",
+                             choices=("auto", "omp", "agy", "openai", "google", "openrouter", "api"), default="auto",
+                             help="auto (omp -> agy -> configured API keys), omp, agy, openai, google, openrouter, or api (OpenAI-compatible)")
         command.add_argument("--usage-run", help="reuse one budget and usage ledger across CLI invocations")
         command.add_argument("--max-launches", type=int, default=16, help="model launches per run (default: 16)")
         command.add_argument("--max-tokens", type=int, default=150_000, help="metered tokens per run (default: 150000)")
