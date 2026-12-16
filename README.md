@@ -1,10 +1,13 @@
 # saved-sync
 
+[![PyPI](https://img.shields.io/pypi/v/saved-sync.svg)](https://pypi.org/project/saved-sync/)
 [![CI](https://github.com/omid511/ig-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/omid511/ig-sync/actions/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/pypi/pyversions/saved-sync.svg)](https://pypi.org/project/saved-sync/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Turn saved Instagram Reels and YouTube playlists into one local, searchable knowledge graph and reviewable agent skills — with resumable downloads, strict model-budget guards, multi-profile model failover, and human-in-the-loop admission gates.
+Turn saved Instagram Reels and YouTube playlists into one local, searchable knowledge graph and reviewable agent skills — with resumable downloads, strict model-budget guards, multi-provider API & harness failover, and human-in-the-loop admission gates.
+
+> **Companion project:** [skill-drawer](https://github.com/omid511/skill-drawer) (`uv tool install skill-drawer`) adds progressive-disclosure skill routing, preflight hooks, and semantic neighborhood review on top of the same local state.
 
 [![A synthetic finding reviewed and marked for a skill draft](docs/demo.webp)](https://github.com/omid511/ig-sync/releases/download/v0.1.0/demo.mp4)
 
@@ -245,7 +248,7 @@ Default state: `$XDG_STATE_HOME/ig-sync` or `~/.local/state/ig-sync`. Pass `--st
 
 - `review --keep` updates the reviewed SQLite index (`reviewed.sqlite3`). The old automatic index (`knowledge.sqlite3`) stays on disk and isn't read or promoted automatically. Existing captures and reports remain reviewable. Old drafts (`skill-drafts/`) cannot be approved through the new gate; generate reviewed drafts from admitted findings. Already-approved registry entries stay readable.
 - A unique verified name with matching purpose can reuse a recent link. With weaker evidence the graph supplies a lead for fresh first-party search, not a verified result.
-- The active index caps nodes at 384, source links per node at four, and admissions per video at three. `saved-sync graph prune --keep 100` previews a trim; add `--apply` to remove the least-supported, oldest entries from the index. This does not delete captures, reports, admissions, or skills.
+- The active index caps nodes at 1,024, source links per node at 4, and admissions per video at 16 (3 base ranked project slots plus high-priority `>= 3` overflow for dense roundups). `saved-sync graph prune --keep 100` previews a trim; add `--apply` to remove the least-supported, oldest entries from the index. This does not delete captures, reports, admissions, or skills.
 - For agents: parse JSON stdout, use only IDs returned by the scan, and persist the usage run name across stages. Exit `1` means one or more attempted items failed or a model usage stop; exit `2` means command or setup failure. Deferred entries may be present even when no work was attempted. `show`, `graph find`, and `skin list` can read committed results during a batch.
 
 Design references: [Agent Skills specification](https://agentskills.io/specification), [Peacock’s compact query interface](https://github.com/kartikeyagg/peacock), and [Peacock’s writing-for-agents guide](https://github.com/daroltuttle/devcom-peacock-skills/blob/main/skills/productivity/writing-for-agents/SKILL.md).
