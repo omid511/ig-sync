@@ -196,6 +196,26 @@ class CompactGraphIndexTest(unittest.TestCase):
             # Preflight (related_sources != None) remains strict and does not trigger single-term fallback.
             self.assertEqual(graph.find("build a resume PDF", compact=True, related_sources=frozenset())["matches"], [])
 
+    def test_preflight_compact_find_suppresses_harness_boilerplate_technique_noise(self):
+        with tempfile.TemporaryDirectory() as temporary, KnowledgeGraph(Path(temporary)) as graph:
+            with graph.db:
+                graph._add("mcp1", "technique", "Connect DesignTaste MCP server to Claude Code or Codex",
+                           "Install and configure MCP server for Claude Code and Codex.", None, 0, "r1", "https://example.test/1", 1)
+                graph._add("proj1", "project", "Cloudflare R2",
+                           "S3-compatible object storage without egress fees.", None, 0, "r2", "https://example.test/2", 2)
+
+            # Meta discussion mentioning Claude Code, Codex, install, skills should not fire unrelated technique.
+            noisy = "Everyone using Claude Code, Codex, or Antigravity to install skills hits prompt bloat."
+            self.assertEqual(graph.find(noisy, compact=True, related_sources=frozenset())["matches"], [])
+
+            # Specific topic query mentioning DesignTaste MCP still matches cleanly in preflight.
+            specific = "Connect the DesignTaste MCP server to Claude Code"
+            self.assertEqual([m["id"] for m in graph.find(specific, compact=True, related_sources=frozenset())["matches"]], ["mcp1"])
+
+            # Concise project matches still pass preflight cleanly.
+            storage = "Need S3-compatible object storage without egress fees"
+            self.assertEqual([m["id"] for m in graph.find(storage, compact=True, related_sources=frozenset())["matches"]], ["proj1"])
+
 
 if __name__ == '__main__':
     unittest.main()

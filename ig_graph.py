@@ -24,6 +24,9 @@ _CONVERSATIONAL_TERMS = _STOP | frozenset(
 _GENERIC_FALLBACK_TERMS = frozenset(
     "add app build check code create deploy file find fix get guide help list make open project run set show start stop task test view workflow write".split()
 )
+_PREFLIGHT_NOISE_TERMS = _GENERIC_FALLBACK_TERMS | frozenset(
+    "ai antigravity claude codex component cursor default design install library link mcp omp page prompt replace review setup skill skills verify work".split()
+)
 _TASK_BREAK = re.compile(r"[.!?;]\s+|\n+|(?:,\s*|\s+)(?:(?:and )?then|and also|also)\s+", re.IGNORECASE)
 _QUERY_EXCLUSION = re.compile(
     r"(?:(?:^|(?<=[.!?;,\n]))\s*|\s+but\s+)"
@@ -620,13 +623,20 @@ class KnowledgeGraph:
                            for part in exclusions):
                         continue
                 score = 2 * len(label_hits) + len(detail_hits)
+                scoped_label_hits = label_hits
+                scoped_hits = hits
                 if scopes and not exact:
-                    score, distinct = max((2 * len(scope & label_hits) + len(scope & detail_hits),
-                                           len(scope & hits)) for scope in scopes)
+                    best = max(
+                        (2 * len(scope & label_hits) + len(scope & detail_hits),
+                         len(scope & hits), scope & label_hits, scope & hits)
+                        for scope in scopes
+                    )
+                    score, distinct, scoped_label_hits, scoped_hits = best
                     if distinct < min_hits:
                         continue
                 if exact or score:
-                    found.append((exact, score, row["id"], distinct, row))
+                    found.append((exact, score, row["id"], distinct, len(scoped_label_hits),
+                                  len(scoped_hits - _PREFLIGHT_NOISE_TERMS), row))
             return found
 
         matches = _scan(terms, min_hits=2 if compact else 1)
@@ -635,16 +645,19 @@ class KnowledgeGraph:
             if focused:
                 matches = _scan(focused, min_hits=1, require_label=len(terms) > 1)
         results = []
-        limit = 4 if compact else 6
+        limit = 2 if (compact and related_sources is not None) else (4 if compact else 6)
         eligible = 0
         fallback = fallback and compact and related_sources is not None
         weak_score = None
         weak = None
-        for exact, score, key, distinct, row in sorted(matches, reverse=True):
+        for exact, score, key, distinct, label_hit_count, substantive_count, row in sorted(matches, reverse=True):
             if related_sources is None and len(results) >= limit:
                 break
-            strong = exact or distinct >= 3
-            consider_weak = fallback and not eligible and not exact and distinct == 2 and (
+            if row["kind"] == "project":
+                strong = exact or (distinct >= 3 and substantive_count >= 2)
+            else:
+                strong = exact or (distinct >= 4 and label_hit_count >= 2 and substantive_count >= 3)
+            consider_weak = fallback and not eligible and not exact and distinct == 2 and substantive_count >= 2 and (
                 weak_score is None or weak_score == score
             )
             sources = None
