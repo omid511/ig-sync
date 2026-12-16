@@ -1146,6 +1146,8 @@ def _doctor_command(cdp_port: int | None = None) -> dict:
         issues.append(f"Chrome CDP port {cdp_port} is not reachable.")
     if not relays and cdp_port is None:
         notes.append("No live OMP Chrome relay detected (only needed during `scan`/`sync`; pass `--cdp-port 9222` for standalone Chrome).")
+    if configured_api_backends() and not backends["brave_search_api_key_set"]:
+        notes.append("Direct API backend configured without BRAVE_SEARCH_API_KEY: extraction and GitHub URL verification work, but non-GitHub web-search link lookup requires BRAVE_SEARCH_API_KEY (unless omp/agy handles search).")
     if not backends["auto_failover_chain"]:
         issues.append("Configure at least one model backend: OPENAI_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY, OPENROUTER_API_KEY, OPENAI_BASE_URL, `agy`, or `omp`.")
     return {"ok": not issues, "tools": tools, "packages": packages, "chrome": chrome_info,

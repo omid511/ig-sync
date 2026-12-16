@@ -29,40 +29,55 @@ flowchart LR
 
 ## Quickstart & Install
 
-Requires Linux, Python 3.11+, [uv](https://docs.astral.sh/uv/), and Google Chrome for collection scans. For Instagram video capture, also install `yt-dlp` and `ffmpeg` (`ffprobe` is included with `ffmpeg`).
+Requires Linux, Python 3.11+, [uv](https://docs.astral.sh/uv/), and Google Chrome (for collection scans). For Instagram video capture, also install `yt-dlp` and `ffmpeg` (`ffprobe` comes with `ffmpeg`):
 
 ```sh
-# 1. Install (Instagram + YouTube)
-uv tool install 'saved-sync[instagram] @ git+https://github.com/omid511/ig-sync.git'
+# System tools for Instagram capture (pick your distro):
+sudo apt install ffmpeg yt-dlp         # Debian / Ubuntu
+sudo dnf install ffmpeg yt-dlp         # Fedora
+
+# 1. Install from PyPI (Instagram + YouTube — installs `saved-sync`, `ig-reels`, `yt-cortex`):
+uv tool install 'saved-sync[instagram]'
+
+#    YouTube-only (captions only, no yt-dlp/ffmpeg/Whisper needed):
+uv tool install saved-sync
 
 #    Or from a local checkout (editable for development):
 uv tool install -e '.[instagram]'
 
-#    YouTube-only (captions only, no yt-dlp/ffmpeg/Whisper needed):
-uv tool install 'saved-sync @ git+https://github.com/omid511/ig-sync.git'
-
 # 2. Verify binaries, Python extras, Chrome, and model backends
 saved-sync doctor
-
-# 3. Check collection backlog, graph stats, and reclaimable disk anytime
-saved-sync status
 ```
 
-`saved-sync --help` works from any directory. It replaces the `ig-sync` command while sharing the same `~/.local/state/ig-sync` state.
+`saved-sync --help` works from any directory. State stays local under `~/.local/state/ig-sync` (override with `--state DIR`).
 
-### Connect a collection
+### Step-by-step setup (no agent harness required)
 
-Open the Saved view for **the account signed into Chrome**, or copy any named collection URL from that account. For example, `https://www.instagram.com/YOUR_USERNAME/saved/all-posts/` or `https://www.instagram.com/YOUR_USERNAME/saved/COLLECTION_SLUG/123456789/`. When several Saved views are open, pass the desired URL to `--collection`.
+1. **Set a model API key** (OpenAI, Google Gemini, OpenRouter, or any OpenAI-compatible server — see table below). Add `BRAVE_SEARCH_API_KEY` too if you want web search to resolve non-GitHub links (extraction and explicit `github.com/owner/repo` links work without Brave):
+   ```sh
+   export GEMINI_API_KEY="..."           # or OPENAI_API_KEY / OPENROUTER_API_KEY
+   export BRAVE_SEARCH_API_KEY="..."     # optional: needed for non-GitHub link lookup without omp/agy
+   ```
+2. **Start a dedicated Chrome profile for collection scans:**
+   ```sh
+   google-chrome --user-data-dir="$HOME/.local/share/ig-sync/chrome" \
+     --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
+   ```
+   Don't copy credentials or expose DevTools beyond `127.0.0.1`.
+3. **Sign into Instagram once** in that Chrome window and open the Saved collection you want to sync (for example, create a dedicated collection like `work-insights` so personal saves don't mix in, and open `https://www.instagram.com/YOUR_USERNAME/saved/COLLECTION_SLUG/123456789/`).
+4. **Verify Chrome + run your first sync** in another terminal (keep Chrome open during `scan`/`sync`, then close it when done):
+   ```sh
+   saved-sync doctor --cdp-port 9222
+   saved-sync sync --cdp-port 9222 --limit 4 --usage-run first-batch
+   saved-sync status
+   saved-sync graph find 'popover spacing'
+   ```
 
-- **OMP:** Open the collection in Chrome with the OMP Browser Relay connected, then run `saved-sync scan`.
-- **Without OMP:** Start Chrome with a dedicated local profile. Sign in through the browser if needed, open the collection, then use `saved-sync scan --cdp-port 9222`. Don't copy credentials or expose DevTools to the network. Close this Chrome instance when finished.
+After your first scan, `saved-sync` remembers that collection as your active collection, so later runs only need `saved-sync sync --cdp-port 9222 --new-only`.
 
-```sh
-google-chrome --user-data-dir="$HOME/.local/share/ig-sync/chrome" \
-  --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
-```
+**Using OMP instead of standalone Chrome:** open your collection in Chrome with the OMP Browser Relay connected and omit `--cdp-port 9222` (`saved-sync scan` / `saved-sync sync --new-only`).
 
-Only scans and opt-in YouTube visual checks need Chrome. Scans open a temporary tab, pause between scrolls, and never navigate your original tab. Resolve login or verification prompts in Chrome. Instagram downloads and YouTube caption fetches don't use browser cookies. Use this only for content you're authorized to access and retain under the source platform's terms.
+Only scans and opt-in YouTube visual checks need Chrome. Scans open a temporary tab, pause between scrolls, close the temporary tab on exit, and never navigate your original tab. Resolve login, cookie-consent, or verification prompts in Chrome and retry. Instagram downloads and YouTube caption fetches don't use browser cookies. Use this only for content you're authorized to access and retain under the source platform's terms.
 
 ### Choose the model backend
 
