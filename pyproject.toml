@@ -3,11 +3,26 @@ name = "yt-cortex"
 version = "0.1.0"
 description = "Turn saved Instagram and YouTube videos into a local knowledge graph and reviewable agent skills."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = ["instagram", "youtube", "knowledge-graph", "agent-skills", "llm", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 # Keep HTTPS transitive dependencies above the patched advisory floors.
 dependencies = ["youtube-transcript-api>=1.2.4,<2", "websockets==16.0", "certifi>=2026.10.18", "urllib3>=2.8"]
 
 [project.urls]
+Homepage = "https://github.com/omid511/ig-sync"
 Repository = "https://github.com/omid511/ig-sync"
 Issues = "https://github.com/omid511/ig-sync/issues"
 

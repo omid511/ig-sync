@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -23,4 +23,28 @@ jobs:
         run: python -m py_compile *.py
 
       - name: Run unit tests
-        run: python -m unittest discover -s . -p "test_*.py" -v
+        run: python -I -m unittest discover -s . -p "test_*.py" -v
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Verify wheel contents and PyPI metadata
+        run: |
+          python3 - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for required in ("ig_api.py", "ig_sync.py", "ig_graph.py", "ig_agy.py", "yt_cortex.py"):
+              assert required in names, f"missing {required} from wheel"
+          print(f"Verified {len(names)} entries in {wheels[0]}")
+          PY
+          uvx twine check dist/*
