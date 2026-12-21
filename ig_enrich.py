@@ -719,9 +719,10 @@ def _search_output(stdout: str, *, identity: tuple[str, str] = ("openai-codex", 
             if isinstance(message, dict) and message.get("role") == "assistant":
                 last = message
     allowed_identities = {identity}
-    if identity == ("openai-codex", _TERRA):
-        from ig_agy import MODEL as AGY_MODEL, PROVIDER as AGY_PROVIDER
-        allowed_identities.add((AGY_PROVIDER, AGY_MODEL))
+    if identity == ("openai-codex", _TERRA) or identity[0] == "antigravity":
+        from ig_agy import PROVIDER as AGY_PROVIDER, allowed_models as agy_allowed_models
+        for agy_model in agy_allowed_models():
+            allowed_identities.add((AGY_PROVIDER, agy_model))
     if (not terminal or last.get("stopReason") not in ("stop", "end_turn")
             or (last.get("provider"), last.get("model")) not in allowed_identities
             or not 1 <= ends == starts <= 8 or errors == ends or not isinstance(last.get("content"), list)):

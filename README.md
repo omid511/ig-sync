@@ -28,7 +28,7 @@ flowchart LR
 - **Token-efficient by default:** Batches up to 3 short Instagram Reels per extraction call with 1080px frames, verifies explicit GitHub URLs directly via the GitHub API, caches verified links across completed reports for 90 days, and reuses official `source_quote` excerpts to skip redundant `curate-projects` web searches.
 - **Metered & budget-bounded:** Persistent per-run launch, token, and estimated-dollar caps (`--usage-run`) that fail closed on quota errors, plus automatic `agy` multi-profile failover across T3 Code subscriptions (`AGY_HOMES`).
 - **Evidence-gated admissions:** Separate tool-free usefulness gate corroborates official project docs before anything enters the graph or skill drafts.
-- **Verified offline:** 80 stdlib unit tests covering Chrome CDP scanning, batched extraction, `agy`/OpenAI/Google/OpenRouter/OpenAI-compatible/Brave transports, quota failover, link caching, budget latching, recovery, and review workflows.
+- **Verified offline:** 85 stdlib unit tests covering Chrome CDP scanning, batched extraction, `agy`/OpenAI/Google/OpenRouter/OpenAI-compatible/Brave transports, quota & model-bucket failover, link caching, budget latching, recovery, and review workflows.
 
 ## Quickstart & Install
 
@@ -61,7 +61,7 @@ saved-sync doctor
    export GEMINI_API_KEY="..."           # or OPENAI_API_KEY / OPENROUTER_API_KEY
    export BRAVE_SEARCH_API_KEY="..."     # optional: needed for non-GitHub link lookup without omp/agy
    ```
-2. **Start a dedicated Chrome profile for collection scans:**
+2. **Start a dedicated Chrome profile for collection scans** (Chrome 136+ requires a non-default `--user-data-dir` for `--remote-debugging-port`):
    ```sh
    google-chrome --user-data-dir="$HOME/.local/share/ig-sync/chrome" \
      --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222
@@ -78,7 +78,21 @@ saved-sync doctor
 
 After your first scan, `saved-sync` remembers that collection as your active collection, so later runs only need `saved-sync sync --cdp-port 9222 --new-only`.
 
-**Using OMP instead of standalone Chrome:** open your collection in Chrome with the OMP Browser Relay connected and omit `--cdp-port 9222` (`saved-sync scan` / `saved-sync sync --new-only`).
+**Using OMP Browser Relay instead of standalone CDP:** if the OMP Browser Relay extension is installed in your Chrome `Default` profile, launching `google-chrome --profile-directory=Default` connects the relay automatically and lets you omit `--cdp-port 9222` (`saved-sync scan --new-only` / `saved-sync sync --new-only`).
+
+### Agent skill (`agy` / `omp` / Claude / Codex)
+
+To let coding agents run `saved-sync` end-to-end (resolving the active collection from `saved-sync status`, launching and closing Chrome automatically for scans, and curating results without asking repetitive setup questions), install [skills/saved-sync/SKILL.md](skills/saved-sync/SKILL.md) into your agent's global skills folder:
+
+```sh
+# Antigravity (`agy` / T3 Code):
+mkdir -p ~/.gemini/config/skills/saved-sync
+cp skills/saved-sync/SKILL.md ~/.gemini/config/skills/saved-sync/SKILL.md
+
+# Or shared agent skills directory (Claude / Codex / OMP):
+mkdir -p ~/.agents/skills/saved-sync
+cp skills/saved-sync/SKILL.md ~/.agents/skills/saved-sync/SKILL.md
+```
 
 Only scans and opt-in YouTube visual checks need Chrome. Scans open a temporary tab, pause between scrolls, close the temporary tab on exit, and never navigate your original tab. Resolve login, cookie-consent, or verification prompts in Chrome and retry. Instagram downloads and YouTube caption fetches don't use browser cookies. Use this only for content you're authorized to access and retain under the source platform's terms.
 
@@ -97,7 +111,7 @@ The default backend is `--model-backend auto`: it walks a quota-aware failover c
 
 Set `BRAVE_SEARCH_API_KEY` if you also want public web search (`project_inspection` / link resolution) via direct API backends; first-party `source_quote` evidence skips web search automatically. Run `saved-sync doctor` to inspect your active failover chain.
 
-**Multi-profile `agy` & T3 Code subscriptions:** `agy` automatically discovers T3 Code Antigravity `usage-home` profiles under `~/.t3/userdata/providers/antigravity/*/usage-home` (before falling back to your default `agy login` home) and fails over to the next profile whenever one hits quota or needs sign-in. You can override the profile list explicitly with `AGY_HOMES=/path/one:/path/two`, or disable T3 profile discovery with `AGY_USE_T3_PROFILES=0`.
+**Multi-profile `agy` & T3 Code subscriptions:** `agy` automatically discovers T3 Code Antigravity `usage-home` profiles under `~/.t3/userdata/providers/antigravity/*/usage-home` (before falling back to your default `agy login` home), sanitizes parent T3/Antigravity environment variables so standalone `agy login` still works when `saved-sync` is invoked from inside a T3 Code session, and extracts `search_web` verification evidence from `agy` transcripts. Whenever a profile hits quota or needs sign-in, `agy` fails over to the next profile; if the primary Gemini quota pool (`gemini-4-neon`) is exhausted across all profiles, it automatically fails over to the secondary Claude pool (`claude-sonnet-5-5-low`, overrideable via `AGY_FALLBACK_MODEL`). You can override the profile list explicitly with `AGY_HOMES=/path/one:/path/two`, or disable T3 profile discovery with `AGY_USE_T3_PROFILES=0`.
 
 ```sh
 saved-sync sync --cdp-port 9222 --model-backend openai --limit 4 --usage-run first-batch
